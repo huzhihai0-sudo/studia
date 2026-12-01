@@ -1,10 +1,24 @@
+import json
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
-from core.issue_check import build_issue_check, format_issue_markdown, make_finding, summarize_issue_gaps
+from core.issue_check import (
+    FAILURE_CLASSES,
+    REPORTABLE_FAILURE_CLASSES,
+    _fingerprint,
+    build_issue_check,
+    format_issue_markdown,
+    make_finding,
+    should_report_failure,
+    summarize_issue_gaps,
+)
 from core.settings import SettingsError, SettingsStore
 from mooc.main import AIMoocHandler
 from web.accounts import AccountError, Accounts
@@ -162,6 +176,241 @@ class IssueCheckCoreTest(unittest.TestCase):
         self.assertEqual(top["manual_count"], 1)
         self.assertEqual(top["auto_count"], 1)
         self.assertEqual(top["sample_course"], "智能制造导论")
+
+    def test_failure_class_taxonomy_and_should_report_failure(self):
+        self.assertEqual(FAILURE_CLASSES, ("adaptation", "protocol", "transient", "risk", "eligibility", "ai"))
+        self.assertEqual(REPORTABLE_FAILURE_CLASSES, frozenset({"adaptation", "protocol"}))
+        self.assertTrue(should_report_failure("adaptation"))
+        self.assertTrue(should_report_failure("protocol"))
+        self.assertTrue(should_report_failure(None))
+        self.assertTrue(should_report_failure(""))
+        for non_reportable in ("transient", "risk", "eligibility", "ai"):
+            self.assertFalse(should_report_failure(non_reportable))
+
+    def test_make_finding_preserves_reason_key_and_evidence_and_renders_markdown(self):
+        from core.observability import normalize_evidence
+        from core.observability.findings import make_finding as obs_make_finding
+
+        long_title = "<p>阅读材料：" + ("测试文本" * 30) + "</p>"
+        f = obs_make_finding(
+            "paper_error",
+            name="期末考试",
+            kind="考试",
+            detail="第 67 题：暂不支持题型 9",
+            reason_key="qtype:9",
+            evidence={
+                "stage": "parse_question",
+                "question_no": "67",
+                "type_id": 9,
+                "type_name": "阅读理解（选择）/完型填空",
+                "title": "材料题",
+                "endpoint": "https://api.example.test/exam/get?token=secret-tok",
+                "http_status": 200,
+                "biz_code": 0,
+                "ignored_secret": "do-not-keep",
+                "snapshot": {"questionType": {"id": 9}, "cookie": "secret-cookie"},
+            },
+        )
+        self.assertEqual(f["reason_key"], "qtype:9")
+        ev = f["evidence"]
+        self.assertEqual(ev["stage"], "parse_question")
+        self.assertEqual(ev["question_no"], "67")
+        self.assertEqual(ev["type_id"], 9)
+        self.assertEqual(ev["type_name"], "阅读理解（选择）/完型填空")
+        self.assertEqual(ev["title"], "材料题")
+        self.assertEqual(ev["http_status"], 200)
+        self.assertEqual(ev["biz_code"], 0)
+        self.assertNotIn("ignored_secret", ev)
+        self.assertNotIn("secret-tok", ev["endpoint"])
+        self.assertEqual(ev["snapshot"]["questionType"], {"id": 9})
+        self.assertEqual(ev["snapshot"]["cookie"], "[hidden]")
+
+        # Verify HTML stripping & length cap on title <= 80, other text <= 120
+        norm_long = normalize_evidence({"title": long_title, "stage": "x" * 200})
+        self.assertNotIn("<p>", norm_long["title"])
+        self.assertLessEqual(len(norm_long["title"]), 80)
+        self.assertLessEqual(len(norm_long["stage"]), 120)
+
+        # Legacy finding without evidence/reason_key omits empty evidence key
+        plain = make_finding("unknown_type", name="旧项", kind="h5")
+        self.assertNotIn("evidence", plain)
+
+        job = {
+            "id": "j9",
+            "kind": "answer",
+            "title": "AI 答题",
+            "platform": "zhs",
+            "course": "shared-1",
+            "course_name": "军事理论",
+            "state": "error",
+            "summary": "发现未适配题型",
+            "lines": [],
+        }
+        check = build_issue_check(job, findings=[f])
+        md = format_issue_markdown(check)
+        self.assertIn("证据：", md)
+        self.assertIn("parse_question", md)
+        self.assertIn("67", md)
+        self.assertIn("阅读理解（选择）/完型填空", md)
+        self.assertIn("材料题", md)
+        self.assertIn("```json", md)
+        self.assertIn('"questionType"', md)
+        self.assertNotIn("secret-cookie", md)
+
+    def test_fingerprint_splits_by_reason_key_and_preserves_legacy_when_empty(self):
+        f_q9 = make_finding("paper_error", name="期末考试", kind="考试", detail="第 67 题", reason_key="qtype:9")
+        f_q10 = make_finding("paper_error", name="期末考试", kind="考试", detail="第 68 题", reason_key="qtype:10")
+        fp_q9 = _fingerprint("zhs", "shared", "c1", "answer", [f_q9])
+        fp_q10 = _fingerprint("zhs", "shared", "c1", "answer", [f_q10])
+        self.assertNotEqual(fp_q9, fp_q10)
+
+        legacy_item = {"code": "unknown_type", "kind": "vr_lab"}
+        empty_rk_item = make_finding("unknown_type", name="互动实验", kind="vr_lab", reason_key="")
+        self.assertEqual(
+            _fingerprint("mooc", "mooc", "c1", "study", [legacy_item]),
+            _fingerprint("mooc", "mooc", "c1", "study", [empty_rk_item]),
+        )
+
+    def test_summarize_issue_gaps_splits_by_reason_key_and_supports_legacy(self):
+        reports = [
+            {
+                "id": "r1",
+                "platform": "zhs",
+                "course_id": "c1",
+                "course_name": "课程A",
+                "status": "open",
+                "source": "auto",
+                "report_count": 2,
+                "reporter_count": 2,
+                "reporters": [{"username": "alice"}, {"username": "bob"}],
+                "updated": 100.0,
+                "payload": {
+                    "items": [
+                        {"code": "paper_error", "bucket": "failed", "label": "试卷未能完成", "kind": "考试", "reason_key": "qtype:9"},
+                    ]
+                },
+            },
+            {
+                "id": "r2",
+                "platform": "zhs",
+                "course_id": "c1",
+                "course_name": "课程A",
+                "status": "open",
+                "source": "manual",
+                "report_count": 1,
+                "reporter_count": 1,
+                "reporters": [{"username": "carol"}],
+                "updated": 200.0,
+                "payload": {
+                    "items": [
+                        {"code": "paper_error", "bucket": "failed", "label": "试卷未能完成", "kind": "考试", "reason_key": "qtype:10"},
+                    ]
+                },
+            },
+            {
+                "id": "r3",
+                "platform": "mooc",
+                "course_id": "c2",
+                "course_name": "旧版课程",
+                "status": "open",
+                "source": "manual",
+                "report_count": 1,
+                "reporter_count": 1,
+                "reporters": [{"username": "dave"}],
+                "updated": 50.0,
+                "payload": {
+                    "items": [
+                        {"code": "unknown_type", "bucket": "unknown", "label": "未适配资源类型", "kind": "vr_lab"},
+                    ]
+                },
+            },
+        ]
+        gaps = summarize_issue_gaps(reports)
+        by_key = {g["key"]: g for g in gaps}
+        self.assertIn("zhs|paper_error|考试|qtype:9", by_key)
+        self.assertIn("zhs|paper_error|考试|qtype:10", by_key)
+        self.assertIn("mooc|unknown_type|vr_lab", by_key)
+        self.assertEqual(by_key["zhs|paper_error|考试|qtype:9"]["reason_key"], "qtype:9")
+        self.assertEqual(by_key["zhs|paper_error|考试|qtype:10"]["reason_key"], "qtype:10")
+        self.assertEqual(by_key["mooc|unknown_type|vr_lab"]["reason_key"], "")
+
+    def test_format_issue_markdown_legacy_check_omits_empty_evidence_and_json_blocks(self):
+        legacy_check = {
+            "platform": "mooc",
+            "platform_name": "MOOC",
+            "course_id": "c1",
+            "course_name": "旧版课程",
+            "course_kind": "mooc",
+            "job_title": "自动学习",
+            "job_state": "done",
+            "items": [
+                {
+                    "code": "unknown_type",
+                    "bucket": "unknown",
+                    "label": "未适配资源类型",
+                    "name": "老节点",
+                    "kind": "h5",
+                    "detail": "暂不支持",
+                    "fields": "id=u1",
+                }
+            ],
+            "logs": [],
+        }
+        md = format_issue_markdown(legacy_check)
+        self.assertIn("老节点", md)
+        self.assertNotIn("证据", md)
+        self.assertNotIn("```json", md)
+
+    def test_build_issue_check_preserves_pre_snapshotted_evidence(self):
+        from core.observability import make_finding as obs_make_finding, snapshot
+
+        raw = {
+            "id": 999,
+            "eid": "d0D6cRJGwAnp95Hel4+MoA==",
+            "questionType": {"id": 9, "name": "阅读理解"},
+            "questionChildrens": [
+                {"id": 1001, "eid": "c1-encrypted-token-value", "questionType": {"id": 1, "name": "单选题"}},
+                {"id": 1002, "eid": "c2-encrypted-token-value", "questionType": {"id": 1, "name": "单选题"}},
+                {"id": 1003, "eid": "c3-encrypted-token-value", "questionType": {"id": 2, "name": "多选题"}},
+            ],
+        }
+        for i in range(25):
+            raw["extra_field_%02d" % i] = i
+
+        expected_snap = snapshot(raw)
+        self.assertEqual(expected_snap["eid"], "str(len=24)")
+        self.assertEqual(expected_snap["questionChildrens"]["_list"], 3)
+        self.assertGreater(expected_snap["_more_keys"], 0)
+
+        finding = obs_make_finding(
+            "paper_error",
+            name="期末考试",
+            kind="考试",
+            detail="第 67 题：暂不支持题型 9",
+            reason_key="qtype:9",
+            evidence={"stage": "parse_question", "snapshot": expected_snap},
+        )
+        self.assertEqual(finding["evidence"]["snapshot"], expected_snap)
+
+        job = {
+            "id": "j-snap",
+            "kind": "answer",
+            "title": "AI 答题",
+            "platform": "zhs",
+            "course": "shared-1",
+            "course_name": "军事理论",
+            "state": "error",
+            "summary": "发现未适配题型",
+            "lines": [],
+        }
+        check = build_issue_check(job, findings=[finding])
+        self.assertIsNotNone(check)
+        actual_snap = check["items"][0]["evidence"]["snapshot"]
+        self.assertEqual(actual_snap, expected_snap)
+        self.assertEqual(actual_snap["eid"], "str(len=24)")
+        self.assertEqual(actual_snap["questionChildrens"]["_list"], 3)
+        self.assertEqual(actual_snap["questionChildrens"]["sample"], expected_snap["questionChildrens"]["sample"])
+        self.assertEqual(actual_snap["_more_keys"], expected_snap["_more_keys"])
 
 
 class MoocStudyCheckTest(unittest.TestCase):
@@ -369,6 +618,58 @@ class IssueReportStorageAndSettingsTest(unittest.TestCase):
             accounts.set_issue_report_status(auto1["id"], "ignored")
             accounts.submit_issue_report(self._sample_check(job_id="j6"), uid="u4", username="dave", source="auto")
             self.assertEqual(accounts.issue_reports()[0]["status"], "ignored")
+
+    def test_same_user_retries_and_repeated_manual_reports_collapse_into_one_reporter_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            accounts = Accounts(directory)
+            # Replay: Suiyue runs 3 failing jobs, clicks manual report on the first two; cc runs 1 failing job.
+            accounts.submit_issue_report(self._sample_check(job_id="j1"), uid="u1", username="Suiyue", source="auto")
+            accounts.submit_issue_report(self._sample_check(job_id="j1"), uid="u1", username="Suiyue", note="第67题报错", source="manual")
+            accounts.submit_issue_report(self._sample_check(job_id="j2"), uid="u1", username="Suiyue", source="auto")
+            dup_manual = accounts.submit_issue_report(self._sample_check(job_id="j2"), uid="u1", username="Suiyue", note="", source="manual")
+            self.assertTrue(dup_manual["already_reported"])
+            accounts.submit_issue_report(self._sample_check(job_id="j3"), uid="u1", username="Suiyue", source="auto")
+            accounts.submit_issue_report(self._sample_check(job_id="j4"), uid="u2", username="cc", source="auto")
+
+            row = accounts.issue_reports()[0]
+            self.assertEqual(row["report_count"], 4)
+            self.assertEqual(row["reporter_count"], 2)
+            self.assertEqual(row["manual_count"], 1)
+            self.assertEqual(len(row["reporters"]), 2)
+            by_name = {r["username"]: r for r in row["reporters"]}
+            self.assertEqual(by_name["Suiyue"]["source"], "manual")
+            self.assertEqual(by_name["Suiyue"]["count"], 3)
+            self.assertEqual(by_name["Suiyue"]["note"], "第67题报错")
+            self.assertEqual(by_name["cc"]["source"], "auto")
+            self.assertEqual(by_name["cc"]["count"], 1)
+
+    def test_legacy_duplicate_reporters_in_db_merge_on_read(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            accounts = Accounts(directory)
+            created = accounts.submit_issue_report(self._sample_check(job_id="j1"), uid="u1", username="Suiyue", source="auto")
+            legacy = [
+                {"uid": "u2", "username": "cc", "job_id": "j4", "at": 400.0, "note": "", "source": "auto"},
+                {"uid": "u1", "username": "Suiyue", "job_id": "j3", "at": 300.0, "note": "", "source": "auto"},
+                {"uid": "u1", "username": "Suiyue", "job_id": "j2", "at": 200.0, "note": "旧备注", "source": "manual"},
+                {"uid": "u1", "username": "Suiyue", "job_id": "j1", "at": 100.0, "note": "", "source": "manual"},
+            ]
+            with accounts.transaction():
+                accounts.db.execute(
+                    "UPDATE issue_reports SET report_count = 4, source = 'manual', reporters_json = ? WHERE id = ?",
+                    (json.dumps(legacy, ensure_ascii=False), created["id"]),
+                )
+            row = accounts.issue_reports()[0]
+            self.assertEqual(row["report_count"], 4)
+            self.assertEqual(row["reporter_count"], 2)
+            self.assertEqual(len(row["reporters"]), 2)
+            self.assertEqual(row["reporters"][0]["username"], "cc")
+            self.assertEqual(row["reporters"][0]["count"], 1)
+            self.assertEqual(row["reporters"][1]["username"], "Suiyue")
+            self.assertEqual(row["reporters"][1]["source"], "manual")
+            self.assertEqual(row["reporters"][1]["count"], 3)
+            self.assertEqual(row["reporters"][1]["at"], 300.0)
+            self.assertEqual(row["reporters"][1]["note"], "旧备注")
 
 
 class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
@@ -608,6 +909,145 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
                 app._answer(platform, selected, True, job)
             codes = [(f["code"], f["name"]) for f in job["findings"]]
             self.assertEqual(codes, [("paper_skipped", "附件作业1"), ("paper_error", "单元测验2")])
+
+
+    def _run_answer(self, outcomes, papers=None):
+        """Run Studia._answer over MOOC papers with a stub runner; return the job's findings."""
+        from ai.client import AIConfig
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            platform = app.platform("mooc")
+            platform.client = Mock(access_token="tok")
+            fake_ai = Mock(session=Mock(), config=AIConfig("https://api.example.com/v1", "gpt-test", "sk-test"))
+            app._ai = Mock(return_value=fake_ai)
+            course = {"courseId": "c1", "courseName": "高等数学"}
+            selected = [(course, {"id": "p%d" % i, "name": "试卷%d" % i, "typeId": 1}, 3)
+                        for i in range(1, len(outcomes) + 1)]
+            job = {"id": "ans2", "kind": "answer", "title": "AI 答题", "course": "c1", "course_name": "高等数学",
+                   "platform": "mooc", "cancel": threading.Event(), "lines": [], "findings": []}
+            fake_runner = Mock()
+            fake_runner.run_paper.side_effect = outcomes
+            with unittest.mock.patch("web.server.AnswerRunner", return_value=fake_runner):
+                app._answer(platform, selected, True, job)
+            return job["findings"]
+
+    def test_answer_keeps_transient_eligibility_risk_and_ai_failures_out_of_reports(self):
+        findings = self._run_answer([
+            {"status": "skipped", "message": "已截止", "failure_class": "eligibility"},
+            {"status": "skipped", "message": "需要验证", "failure_class": "risk"},
+            {"status": "needs_review", "message": "2 题 AI 没答上", "failure_class": "ai"},
+            {"status": "error", "message": "智慧树返回 HTTP 503", "failure_class": "transient"},
+            {"status": "submission_unknown", "message": "交卷超时", "failure_class": "transient"},
+        ])
+        self.assertEqual(findings, [])
+
+    def test_answer_reports_protocol_and_unclassified_results(self):
+        findings = self._run_answer([
+            {"status": "skipped", "message": "附件作业不支持"},  # legacy runner: no class, still a gap
+            {"status": "error", "message": "答题卡格式异常", "failure_class": "protocol"},
+        ])
+        self.assertEqual([(f["code"], f["name"]) for f in findings],
+                         [("paper_skipped", "试卷1"), ("paper_error", "试卷2")])
+        self.assertTrue(all(f["fields"] for f in findings))
+
+    def test_answer_passes_runner_findings_through_with_their_evidence(self):
+        f67 = make_finding("paper_error", detail="第 67 题：暂不支持题型 9", reason_key="qtype:9",
+                           evidence={"stage": "parse_question", "question_no": "67", "type_id": 9,
+                                     "snapshot": {"questionType": {"id": 9}, "questionChildrens": [{"id": 1}]}})
+        f68 = make_finding("paper_error", name="自带名称", kind="考试", detail="第 68 题：暂不支持题型 10",
+                           reason_key="qtype:10", evidence={"stage": "parse_question", "type_id": 10})
+        findings = self._run_answer([
+            {"status": "error", "message": "2 种题型未适配", "failure_class": "adaptation", "findings": [f67, f68]},
+        ])
+        self.assertEqual([(f["reason_key"], f["name"]) for f in findings],
+                         [("qtype:9", "试卷1"), ("qtype:10", "自带名称")])
+        self.assertEqual(findings[0]["evidence"]["snapshot"]["questionType"], {"id": 9})
+        self.assertEqual(findings[0]["kind"], "测验")
+        self.assertEqual(findings[1]["kind"], "考试")
+        self.assertTrue(findings[0]["fields"])
+        check = build_issue_check(
+            {"id": "ans2", "kind": "answer", "platform": "mooc", "course": "c1", "state": "done"}, findings=findings)
+        self.assertEqual([it["reason_key"] for it in check["items"]], ["qtype:9", "qtype:10"])
+
+    def test_answer_classifies_errors_raised_by_the_runner(self):
+        from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
+
+        findings = self._run_answer([
+            TaskUnavailableError("已截止；截止时间 12-01 00:00"),
+            TaskUnavailableError("附件作业请在平台完成。", "adaptation"),
+            ExamError("试卷结构异常"),
+            ExamServiceError("MOOC 返回 HTTP 502"),
+        ])
+        self.assertEqual([(f["code"], f["name"]) for f in findings],
+                         [("paper_skipped", "试卷2"), ("paper_error", "试卷3")])
+
+
+    def test_job_level_unreadable_answers_are_reported_but_outages_are_not(self):
+        from core.auth import PlatformResponseError, PlatformUnavailable
+
+        def failing(exc):
+            def target():
+                raise exc
+            return target
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            job, _ = self._run_stub_job(app, failing(PlatformUnavailable("智慧树返回 HTTP 503，请稍后重试")))
+            self.assertIsNone(job.get("issue_check"))
+            job, _ = self._run_stub_job(app, failing(PlatformResponseError("智慧树课程列表返回格式异常，请稍后重试")))
+            self.assertEqual([it["code"] for it in job["issue_check"]["items"]], ["job_error"])
+
+def _studia_js_functions(*names):
+    """Top-level function declarations from studia.js, each ending at its column-0 closing brace."""
+    src = (Path(__file__).resolve().parent.parent / "web" / "static" / "studia.js").read_text(encoding="utf-8")
+    parts = [re.search(r"^const SHARE_LABEL = .*;$", src, re.M).group(0)]
+    for name in names:
+        start = src.index("\nfunction %s(" % name) + 1
+        parts.append(src[start:src.index("\n}\n", start) + 2])
+    return "\n".join(parts)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class IssueMarkdownParityTest(unittest.TestCase):
+    """「复制诊断」is built in the browser; it must say what the Python formatter says."""
+
+    def _js_markdown(self, check):
+        code = _studia_js_functions("issueEvidenceLine", "snapshotJson", "formatIssueMarkdown")
+        script = ("const fs = require('fs'); const input = JSON.parse(fs.readFileSync(0, 'utf8'));"
+                  "const fmt = new Function(input.code + '\\nreturn formatIssueMarkdown;')();"
+                  "process.stdout.write(fmt(input.check));")
+        out = subprocess.run(["node", "-e", script], input=json.dumps({"code": code, "check": check}),
+                             capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def test_evidence_and_snapshot_render_identically_and_legacy_items_stay_bare(self):
+        items = [
+            make_finding("paper_error", name="军事理论期末", kind="考试", detail="第 67、68 题：暂不支持题型 9",
+                         fields="id=sex-1", reason_key="qtype:9",
+                         evidence={"stage": "parse_question", "question_no": "67、68", "type_id": 9,
+                                   "type_name": "阅读理解（选择）/完型填空", "title": "<p>阅读材料，回答问题</p>",
+                                   "snapshot": {"questionType": {"name": "完型", "id": 9}, "10": 1, "2": True,
+                                                "questionChildrens": [{"questionType": {"id": 1}, "name": "小题 \"一\""},
+                                                                      {"questionType": {"id": 2}, "name": None}]}}),
+            make_finding("paper_unknown", name="单元测验", detail="交卷回查失败",
+                         evidence={"stage": "submit", "endpoint": "ai.icve.com.cn/prod-api/exam/submit",
+                                   "http_status": 200, "biz_code": 0}),
+            make_finding("paper_skipped", name="旧记录", kind="作业", detail="附件作业不支持"),
+            {"code": "paper_error", "label": "试卷未能完成", "name": "空证据", "evidence": {}},
+        ]
+        check = {"platform": "zhs", "platform_name": "智慧树", "course_type": "共享课", "course_name": "军事理论",
+                 "course_id": "shared-1", "course_kind": "shared", "job_title": "AI 答题", "job_state": "done",
+                 "job_summary": "处理完成 0/1 份试卷", "progress": 100, "items": items,
+                 "logs": [{"time": "13:14", "text": "第 67 题解析失败"}, {"text": "无时间"}]}
+        py = format_issue_markdown(check)
+        self.assertIn('     {"10":1,"2":true,"questionChildrens":{"_list":2,"sample":[', py)
+        self.assertIn("   - 证据：阶段=submit, 接口=ai.icve.com.cn/prod-api/exam/submit HTTP 200 biz=0", py)
+        self.assertEqual(self._js_markdown(check), py)
+        legacy = py.split("3. [")[1].split("4. [")[0]
+        self.assertNotIn("证据", legacy)
+        self.assertNotIn("```", py.split("4. [")[1])
 
 
 if __name__ == "__main__":
