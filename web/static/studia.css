@@ -318,6 +318,8 @@ code { font: 12px var(--mono); padding: 1px 5px; border-radius: 3px; background:
 .seg .tab[aria-selected="true"]::before { opacity: 1; }
 .seg .tab::after { display: none; }
 .seg .tab[aria-selected="true"] { color: var(--text); }
+.seg .tab[aria-checked="true"]::before { opacity: 1; }
+.seg .tab[aria-checked="true"] { color: var(--text); }
 .acts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 14px; }
 .act { display: flex; flex-direction: column; gap: 6px; padding: 16px 16px 14px; border-radius: 12px; background: var(--card); box-shadow: 0 0 0 1px var(--line); text-align: left; transition: box-shadow .4s var(--ease), transform .4s var(--ease); }
 @media (hover: hover) { .act:not([disabled]):hover { box-shadow: 0 0 0 1px var(--line-2), 0 6px 18px rgb(20 24 30 / .07); transform: translateY(-1px); } }
@@ -768,11 +770,11 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .modal { width: 432px; max-width: calc(100% - 32px); padding: 24px 24px 18px; border: 0; border-radius: 12px; background: var(--card); color: var(--text);
          box-shadow: inset 0 2px 0 var(--indigo), 0 0 0 1px var(--line), 0 22px 48px rgb(20 24 30 / .18); overflow: hidden; }
 .modal.model_modal { width: 480px; }
-.modal.issue_modal { width: 512px; max-height: min(86vh, 720px); }
-.modal.issue_modal[open] { display: flex; flex-direction: column; }
-.modal.issue_modal > form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.issue_body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 -4px; padding: 0 4px 2px; }
-.modal.issue_modal .modal_btns { flex: none; margin-top: 14px; }
+.modal.issue_modal { width: 512px; max-height: min(86vh, 720px); overflow-y: auto; }  /* a very short screen scrolls the whole dialog */
+/* Plain block layout: only the middle scrolls, at a height of its own. (A flex column sized by the dialog's
+   max-height collapsed the form to nothing in Safari, leaving just the title.) */
+.issue_body { max-height: min(56vh, 480px); overflow-y: auto; overscroll-behavior: contain; margin: 0 -4px; padding: 0 4px 2px; }
+.modal.issue_modal .modal_btns { margin-top: 14px; }
 .issue_card { border-radius: 9px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; margin-bottom: 14px; }
 .issue_course { display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: var(--card); border-bottom: 1px solid var(--line); }
 .issue_list { display: grid; gap: 8px; padding: 12px 14px; max-height: 220px; overflow-y: auto; }
@@ -789,6 +791,18 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .issue_snap summary { cursor: pointer; user-select: none; }
 .issue_snap summary:hover { color: var(--text); }
 .issue_fixture { display: inline-block; margin-top: 5px; font-size: 12px; }
+
+/* ---------------------------------------------------------------- 适配进度: one row per problem, like the task history */
+/* Rows grow with a long note, so the cell and the status line up with the course name, not the middle. */
+.adapt_item { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: start; gap: 14px; padding: 12px 16px; line-height: 20px; }
+.adapt_item > .cell { margin-top: 4px; }
+.adapt_item .t1 { min-width: 0; font-weight: 600; }
+.adapt_item .t1 small { display: block; margin-top: 2px; font-weight: 400; font-size: 12px; line-height: 18px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adapt_item .t1 .adapt_note { white-space: normal; color: var(--text-2); }
+.adapt_item > .state { line-height: 20px; }
+.modal.fixed_modal { width: 440px; }
+.fixed_modal .runs { margin: 16px 0 4px; }
+.fixed_modal .adapt_item { padding: 10px 14px; }
 .issue_snap pre { margin: 5px 0 0; padding: 6px 8px; border-radius: 5px; background: var(--well); color: var(--text-2); font: 11px/1.5 var(--mono);
   max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .issue_note_field { margin-bottom: 10px; }
@@ -808,6 +822,12 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .report_note { flex-basis: 100%; color: var(--text-2); font-size: 12.5px; line-height: 1.5; }
 .report_logs { border-radius: 7px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); padding: 6px 0; margin-bottom: 12px; max-height: 200px; overflow-y: auto; font: 11.5px/19px var(--mono); }
 .report_actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.report_status { margin: 0; }
+.report_note { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; }
+.report_note .row_input { flex: 1 1 260px; height: 32px; padding: 0 11px; font-size: 13px; }
+.report_member_note { margin: 0 0 10px; font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
+.report_member_note .link { margin-left: 8px; font-size: 12.5px; }
+.report_status .tab { height: 26px; padding: 0 12px; font-size: 12.5px; }
 @media (max-width: 520px) {
   .form_grid { grid-template-columns: 1fr; }
   .modal.issue_modal { padding: 20px 18px 16px; }
@@ -1101,6 +1121,7 @@ button.switch { border: 0; padding: 0; cursor: pointer; }
   .model.plain.invite_row { grid-template-columns: minmax(0, 1fr) auto; } .model.plain.invite_row .row_btns { grid-column: 2; }
   .model.report_row { grid-template-columns: auto minmax(0, 1fr); } .model.report_row .row_btns { grid-column: 1 / -1; }
   .report_detail { padding: 12px; }
+  .adapt_item { padding: 10px 12px; }
   .field { grid-template-columns: 1fr; gap: 4px; }
   .form_btns { flex-wrap: wrap; }
   .row_form { grid-column: 1 / -1; } .row_form .grow { display: none; } .row_form .btn { flex: 1; } .row_input { flex: 1 1 100%; height: 40px; font-size: 16px; }

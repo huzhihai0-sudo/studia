@@ -683,6 +683,15 @@ class Hub:
         saved = self.accounts.setting("email_prompt", True)
         return saved if isinstance(saved, bool) else True
 
+    def member_reports(self, uid):
+        """「适配进度」: the problems this person ran into and where each one is; seen_at is when they last
+        looked, so the page can say once what got fixed since."""
+        if not self.issue_report():
+            return {"enabled": False, "reports": [], "seen_at": 0}
+        seen = self.accounts.setting("reports_seen:" + uid, 0)
+        return {"enabled": True, "reports": self.accounts.member_issue_reports(uid),
+                "seen_at": seen if isinstance(seen, (int, float)) else 0}
+
     def record_issue_check(self, uid, check):
         """Silently aggregate post-task adaptation findings into the site-wide radar when enabled."""
         if not self.issue_report() or not isinstance(check, dict):
@@ -1229,6 +1238,11 @@ class HostedAccess:
             fresh = hub.accounts.user(user["id"])
             hub.audit("email", actor=user["username"], ip=self._ip(request))
             return {"user": fresh}
+        if method == "GET" and path == "/api/my/reports":
+            return hub.member_reports(user["id"])
+        if method == "POST" and path == "/api/my/reports/seen":
+            hub.accounts.set_setting("reports_seen:" + user["id"], time.time())
+            return {"ok": True}
         if method == "POST" and path == "/api/reports":
             if not hub.issue_report():
                 raise HttpError(403, "管理员已关闭课程适配上报")
@@ -1294,7 +1308,10 @@ class HostedAccess:
             return {"reports": reports, "gaps": summarize_issue_gaps(reports), "enabled": hub.issue_report()}
         match = re.fullmatch(r"/api/admin/reports/([\w-]+)/status", path)
         if method == "POST" and match:
-            hub.accounts.set_issue_report_status(match[1], str(body.get("status") or ""))
+            try:
+                hub.accounts.set_issue_report_status(match[1], str(body.get("status") or ""), str(body.get("note") or ""))
+            except AccountError as exc:
+                raise HttpError(400, str(exc))
             return {"ok": True}
         match = re.fullmatch(r"/api/admin/reports/([\w-]+)/delete", path)
         if method == "POST" and match:

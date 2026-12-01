@@ -105,7 +105,7 @@ const state = {
   platforms: [], courses: {}, papers: {}, paperErrors: {}, units: {}, selected: {}, earned: {}, qaDraft: {}, qaPosts: {}, qaRoom: {}, qaPeers: null, qaOpen: new Set(),
   jobs: [], siteJobs: 0, runs: {}, focus: null, jobLimit: 4, zhsParallel: false, issueReport: true, history: [], view: "", loginToken: { cancelled: true }, returnTo: "", lastDone: null,
   current: store.get("studia-platform", ""), meOpen: false, adminTab: "people", logFilter: "all", accountEdit: null, passwordSent: null, adminEdit: null, pausedOpen: new Set(),
-  adminLists: {}, adminOpen: null, reportOpen: null, shownIssueJobs: new Set(), pendingIssues: [],
+  adminLists: {}, adminOpen: null, reportOpen: null, myReports: null, myReportsSeen: 0, adaptOn: true, shownIssueJobs: new Set(), pendingIssues: [],
 };
 function freshRun() { return { detail: "", overall: null, sub: null, lines: [], unit: null }; }
 const runOf = (id) => (state.runs[id] = state.runs[id] || freshRun());
@@ -370,11 +370,12 @@ function renderSidebar() {
   const role = me ? (me.role === "admin" ? "管理员" : "成员") : "只有这台电脑能访问";
   const admin = me?.role === "admin";
   const under = (...prefixes) => prefixes.some((x) => view.startsWith(x));
-  patch($(".side_foot"), `<button class="me" data-me aria-haspopup="menu" aria-expanded="${state.meOpen}" aria-current="${under("#/me", "#/profile", "#/settings", "#/admin")}">
+  patch($(".side_foot"), `<button class="me" data-me aria-haspopup="menu" aria-expanded="${state.meOpen}" aria-current="${under("#/me", "#/profile", "#/settings", "#/admin", "#/adapt")}">
       <span class="avatar">${esc(initial)}</span><span class="who"><b>${esc(name)}</b><small>${role}</small></span>
       <span class="chev">${ICON.updown}</span></button>
     ${state.meOpen ? `<div class="menu me_menu" role="menu">
       ${me ? `<button class="menu_row" role="menuitem" data-go="#/profile">${ICON.user}<span class="grow">个人资料</span></button>` : ""}
+      ${adaptVisible() ? `<button class="menu_row" role="menuitem" data-go="#/adapt">${ICON.cells}<span class="grow">适配进度</span>${unseenFixed().length ? `<b class="badge">${unseenFixed().length}</b>` : ""}</button>` : ""}
       <button class="menu_row" role="menuitem" data-go="#/settings">${ICON.gear}<span class="grow">设置</span><span class="kbd">⌘,</span></button>
       ${admin ? `<button class="menu_row" role="menuitem" data-go="#/admin">${ICON.shield}<span class="grow">管理后台</span></button>` : ""}
       <div class="psep"></div>
@@ -384,14 +385,14 @@ function renderSidebar() {
 
   // Phones: three tabs at the bottom; a page one level down (a course, a settings tab) gets a back
   // button in the top bar instead of the logo. The platform switch only sits on the overview.
-  const back = under("#/course") ? ["#/home", "课程"] : under("#/profile", "#/settings", "#/admin") ? ["#/me", "我的"] : null;
+  const back = under("#/course") ? ["#/home", "课程"] : under("#/profile", "#/settings", "#/admin", "#/adapt") ? ["#/me", "我的"] : null;
   patch($(".mbar"), back ? `<button class="mback" data-go="${back[0]}">${ICON.back}<span>${back[1]}</span></button><span class="grow"></span>`
     : `<img class="mark" src="icon.svg" alt=""><b>Studia</b><span class="grow"></span>${under("#/home", "#/login") ? platforms : ""}`);
   const jobsBadge = state.jobs.length + (admin ? siteCount() : 0);
   patch($(".mtabs"), `
     <button class="mtab" data-go="#/home" aria-current="${under("#/home", "#/course", "#/login")}">${ICON.cells}<span>课程</span></button>
     <button class="mtab" data-go="#/jobs" aria-current="${view === "#/jobs"}">${ICON.pulse}<span>任务</span>${jobsBadge ? `<b class="badge">${jobsBadge}</b>` : ""}</button>
-    <button class="mtab" data-go="#/me" aria-current="${under("#/me", "#/profile", "#/settings", "#/admin")}"><span class="avatar">${esc(initial)}</span><span>我的</span></button>`);
+    <button class="mtab" data-go="#/me" aria-current="${under("#/me", "#/profile", "#/settings", "#/admin", "#/adapt")}"><span class="avatar">${esc(initial)}</span><span>我的</span></button>`);
   placeInk();
 }
 // The account menu fades down before it is gone; a second close while it fades does nothing.
@@ -1045,7 +1046,8 @@ const VIEWS = {
       const reports = data.reports?.reports || [];
       const gaps = data.reports?.gaps || [];
       const enabled = data.reports?.enabled !== false;
-      const STATUS_META = { open: ["wait", "待处理"], resolved: ["blue", "已处理"], ignored: ["", "已忽略"] };
+      const STATUS_META = Object.fromEntries(Object.entries(ADAPT_STATUS).map(([k, [, word]]) => [k, [{ open: "wait", fixing: "blue" }[k] || "", word]]));
+      const TIMELINE_WORD = { open: "发现", fixing: "处理中", resolved: "已修好", ignored: "不支持" };
       const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树" };
       const gapTagOf = (platform, item) => `${platform}|${item?.kind || item?.code || "job_error"}`;
       const gapOptions = [];
@@ -1067,7 +1069,7 @@ const VIEWS = {
         }
       }
       const FACETS = [
-        ["status", "状态", [["open", "待处理"], ["resolved", "已处理"], ["ignored", "已忽略"]].map(([k, name]) => [k, name, (r) => r.status === k])],
+        ["status", "状态", Object.keys(ADAPT_STATUS).map((k) => [k, ADAPT_STATUS[k][1]]).map(([k, name]) => [k, name, (r) => r.status === k])],
         ["source", "来源", [["manual", "成员上报", (r) => (r.source || "manual") === "manual"], ["auto", "自动检测", (r) => r.source === "auto"]]],
         ...(gapOptions.length ? [["gap", "缺口", gapOptions]] : []),
         ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"]].map(([k, name]) => [k, name, (r) => r.platform === k])],
@@ -1094,8 +1096,18 @@ const VIEWS = {
           p.progress != null ? `进度：${p.progress}%` : "",
           shares ? `考核：${shares}` : "",
         ].filter(Boolean).join(" · ");
+        const timeline = (r.timeline || []).map((e) =>
+          `${e.event === "regressed" ? "又出现" : TIMELINE_WORD[e.status] || e.status} ${shortTime(e.at)}`).join(" → ");
+        const memberNote = r.status === "ignored" ? [...(r.timeline || [])].reverse().find((e) => e.status === "ignored")?.note || "" : "";
+        const noteForm = state.reportNote === r.id ? `<form class="report_note" data-report-note="${esc(r.id)}">
+            <input class="row_input" name="note" maxlength="120" required autocomplete="off" value="${esc(memberNote)}"
+              placeholder="告诉成员怎么办，比如：附件作业需要在平台上传文件" aria-label="给成员的说明">
+            <button class="btn small primary">${r.status === "ignored" ? "保存说明" : "设为不支持"}</button>
+            <button type="button" class="btn small" data-report-note-cancel>取消</button></form>`
+          : memberNote ? `<p class="report_member_note">给成员的说明：${esc(memberNote)}<button class="link" data-report-note-edit="${esc(r.id)}">修改</button></p>` : "";
         return `<div class="report_detail" data-report-detail="${esc(r.id)}">
           <div class="report_meta">${esc(metaLine)}</div>
+          ${timeline ? `<div class="report_meta">${esc(timeline)}</div>` : ""}
           <div class="report_subhead">问题（${items.length}）</div>
           <div class="issue_list">${items.map((it, i) => `<div class="issue_item">
             <div class="issue_item_head"><span class="pill ${ISSUE_PILL[it.bucket] || ""}">${esc(it.label || it.code)}</span>
@@ -1111,12 +1123,12 @@ const VIEWS = {
           ${logs.length ? `<div class="report_subhead">日志</div>
             <div class="report_logs">${logs.slice(0, 12).map((l) => `<div class="line ${l.level === "error" ? "err" : l.level === "warn" ? "warn" : ""}">
               <time>${esc(l.time || "")}</time><span class="lv"></span><span class="msg">${esc(l.text || "")}</span></div>`).join("")}</div>` : ""}
+          ${noteForm}
           <div class="report_actions">
-            <button class="btn small" data-report-copy="${esc(r.id)}">复制诊断</button>
-            ${r.status !== "resolved" ? `<button class="btn small primary" data-report-status="${esc(r.id)}" data-to-status="resolved">已处理</button>` : ""}
-            ${r.status !== "open" ? `<button class="btn small" data-report-status="${esc(r.id)}" data-to-status="open">重开</button>` : ""}
-            ${r.status !== "ignored" ? `<button class="btn small" data-report-status="${esc(r.id)}" data-to-status="ignored">忽略</button>` : ""}
+            <div class="tabs seg report_status" role="radiogroup" aria-label="处理状态">${["open", "fixing", "resolved", "ignored"].map((k) =>
+              `<button class="tab" role="radio" aria-checked="${r.status === k}" data-report-status="${esc(r.id)}" data-to-status="${k}">${STATUS_META[k][1]}</button>`).join("")}</div>
             <span class="grow"></span>
+            <button class="btn small" data-report-copy="${esc(r.id)}">复制诊断</button>
             <button class="btn small danger" data-report-delete="${esc(r.id)}" data-confirm="确认删除">删除</button>
           </div></div>`;
       };
@@ -1365,11 +1377,28 @@ const VIEWS = {
       navigator.clipboard?.writeText(JSON.stringify(JSON.parse(fx), null, 2) + "\n").then(
         () => toast("已复制测试数据，存进 tests/fixtures/adaptation/ 即可回放"), () => toast("复制失败，请用「复制诊断」"));
     });
+    // 不支持 asks for a note to members first (an inline field above the status switch).
+    const openNote = (id) => {
+      state.reportNote = id;
+      VIEWS.admin("local", tab).then(() => page.querySelector(`[data-report-note="${CSS.escape(id)}"] input`)?.focus());
+    };
     on("[data-report-status]", (el) => {
+      if (el.getAttribute("aria-checked") === "true") return;
       const to = el.dataset.toStatus;
-      const word = { open: "已重新打开", resolved: "已标记处理完成", ignored: "已忽略" }[to] || "已更新";
+      if (to === "ignored") return openNote(el.dataset.reportStatus);
+      state.reportNote = null;
+      const word = { open: "已改回待处理", fixing: "已标记处理中", resolved: "已标记已修好，碰到过的成员登录后会收到提示" }[to] || "已更新";
       act(`/api/admin/reports/${el.dataset.reportStatus}/status`, { status: to }, word);
     });
+    on("[data-report-note-edit]", (el) => openNote(el.dataset.reportNoteEdit));
+    on("[data-report-note-cancel]", () => { state.reportNote = null; VIEWS.admin("local", tab); });
+    page.querySelectorAll("[data-report-note]").forEach((form) => (form.onsubmit = (e) => {
+      e.preventDefault();
+      const note = form.elements.note.value.trim();
+      if (!note) return form.elements.note.focus();
+      state.reportNote = null;
+      act(`/api/admin/reports/${form.dataset.reportNote}/status`, { status: "ignored", note }, "已标记不支持，成员能看到这句说明");
+    }));
     on("[data-report-delete]", (el) => {
       if (state.reportOpen === el.dataset.reportDelete) state.reportOpen = null;
       act(`/api/admin/reports/${el.dataset.reportDelete}/delete`, {}, "已删除上报记录");
@@ -1557,10 +1586,20 @@ const VIEWS = {
       <div class="lrows">${state.platforms.map((p) => row(`data-go="${p.rescan || qaSoon(p) ? rescanLink(p) : p.logged_in ? platTarget : `#/login/${p.id}`}"`,
         `<span class="plat ${p.id}">${INITIAL[p.id]}</span>`, p.name, platformStatus(p),
         p.rescan || qaSoon(p) ? '<span class="lrow_go">扫码</span>' : p.logged_in ? ICON.chev : '<span class="lrow_go">登录</span>')).join("")}</div>
+      ${adaptVisible() ? `<div class="lrows" style="margin-top:14px">${row('data-go="#/adapt"', ICON.cells, "适配进度",
+        unseenFixed().length ? `${unseenFixed().length} 项已修好` : "")}</div>` : ""}
       <div class="section"><h2>设置</h2></div>
       <div class="lrows">${row('data-go="#/settings/models"', ICON.spark, "AI 模型")}${row('data-go="#/settings/study"', ICON.gear, "偏好")}${me?.role === "admin" ? row('data-go="#/admin"', ICON.shield, "管理后台") : ""}</div>
       <div class="lrows" style="margin-top:14px">${row("data-toggle-theme", ICON.moon, "夜读模式", "", '<span class="switch" aria-hidden="true"></span>')}</div>
       ${me ? '<button class="btn danger me_out" data-signout>退出 Studia</button>' : ""}`);
+  },
+
+  async adapt() {
+    if (!adaptVisible()) return go("#/me");
+    if (!state.myReports) setPage(`<h1 class="title">适配进度</h1><div class="empty loading">正在读取…</div>`);
+    else paintAdapt();
+    await loadMyReports();
+    if (state.view === "#/adapt") paintAdapt();
   },
 
   login(pid, again) {
@@ -2206,10 +2245,103 @@ function progressBar(run) {
   const { pct, label } = progressOf(run);
   return pct == null ? "进行中" : `<span class="bar"><i style="width:${pct}%"></i></span><span class="mono">${esc(label)}</span>`;
 }
+/* ---------------------------------------------------------------- 适配进度 (members, hosted): the problems they ran into */
+
+// One answer-sheet cell says where a problem is: waiting (marker), being fixed (filling), fixed (inked), not
+// supported (dashed). Members get just that; the evidence and the work stay in 管理后台 · 适配上报.
+// The same four words on both sides: the admin panel, 适配进度 and the task history.
+const ADAPT_STATUS = {
+  open: ["waiting", "待处理", "waiting"], fixing: ["running", "处理中", ""],
+  resolved: ["done", "已修好", "done"], ignored: ["skipped", "不支持", "stopped"],
+};
+// "12-01 13:14". (Not named when: Chrome has a global when() of its own, and a missing helper would silently call it.)
+const shortTime = (t) => {
+  const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
+  return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+const lastAt = (r, status) => [...(r.timeline || [])].reverse().find((e) => !status || e.status === status)?.at || 0;
+const reportOf = (fingerprint) => (fingerprint && (state.myReports || []).find((r) => r.fingerprint === fingerprint)) || null;
+const unseenFixed = () => (state.myReports || []).filter((r) => r.status === "resolved" && lastAt(r, "resolved") > state.myReportsSeen);
+// Administrators already see every report, with its evidence, in the admin panel.
+const adaptVisible = () => session.mode === "hosted" && Boolean(session.user) && session.user.role !== "admin" && state.issueReport;
+
+async function loadMyReports() {
+  if (!adaptVisible()) return null;
+  try {
+    const data = await api("/api/my/reports");
+    state.myReports = data.reports || [];
+    state.myReportsSeen = data.seen_at || 0;
+    state.adaptOn = data.enabled !== false;
+    return data;
+  } catch { return null; }
+}
+
+function markFixedSeen() {
+  if (!unseenFixed().length) return;
+  state.myReportsSeen = Date.now() / 1000;
+  api("/api/my/reports/seen", { method: "POST", body: {} }).catch(() => {});
+  renderSidebar();
+}
+
+// Course, then one line: what failed, or for 不支持 what to do instead (the admin's note, never cut off).
+function adaptItem(r) {
+  const [cell, word, tone] = ADAPT_STATUS[r.status] || ["", r.status, ""];
+  const first = r.items?.[0];
+  const note = r.status === "ignored" && r.note;
+  const line = note ? [first?.name, note].filter(Boolean).join("：")
+    : (first ? [first.name, first.detail || first.label].filter(Boolean).join(" · ") : "")
+      + ((r.items?.length || 0) > 1 ? ` 等 ${r.items.length} 项` : "");
+  return `<div class="adapt_item" data-key="${esc(r.id)}"><i class="cell ${cell}"></i>
+      <span class="t1">${esc(r.course_name)}<small${note ? ' class="adapt_note"' : ""}>${esc(line)}</small></span>
+      <span class="state ${tone}">${word}</span></div>`;
+}
+
+function paintAdapt() {
+  const list = state.myReports || [];
+  const head = `<h1 class="title">适配进度</h1>`;
+  if (!state.adaptOn) return setPage(`${head}<div class="empty">管理员已关闭适配上报</div>`);
+  if (!list.length) return setPage(`${head}<div class="empty">还没有遇到需要适配的问题</div>`);
+  const group = (title, rows) => rows.length ? `<div class="section"><h2>${title}</h2><span class="aside">${rows.length}</span></div>
+      <div class="runs">${rows.map((r) => adaptItem(r)).join("")}</div>` : "";
+  setPage(head + group("未解决", list.filter((r) => r.status === "open" || r.status === "fixing"))
+    + group("已解决", list.filter((r) => r.status === "resolved" || r.status === "ignored")));
+  markFixedSeen();
+}
+
+// Once, after signing in: what got fixed since this person last looked.
+function noticeFixed(tries = 0) {
+  const fixed = unseenFixed();
+  if (!fixed.length || state.view === "#/adapt") return;
+  if (document.querySelector("dialog[open]")) {  // after the dialog that is up (an issue check, binding an email)
+    if (tries < 30) setTimeout(() => noticeFixed(tries + 1), 4000);
+    return;
+  }
+  const dialog = document.createElement("dialog");
+  dialog.className = "modal fixed_modal";
+  dialog.setAttribute("aria-labelledby", "fixed-modal-title");
+  dialog.innerHTML = `<form method="dialog">
+      <h3 id="fixed-modal-title" tabindex="-1" autofocus>适配好了</h3>
+      <p class="sub">你之前遇到的问题已经修好</p>
+      <div class="runs">${fixed.slice(0, 5).map((r) => adaptItem(r)).join("")}</div>
+      ${fixed.length > 5 ? `<p class="issue_more">还有 ${fixed.length - 5} 项，见「我的 · 适配进度」</p>` : ""}
+      <div class="modal_btns"><span class="grow"></span><button type="button" class="btn primary" data-fixed-close>知道了</button></div></form>`;
+  document.body.appendChild(dialog);
+  dialog.addEventListener("cancel", (e) => { e.preventDefault(); closeModal(dialog); });
+  dialog.addEventListener("close", () => dialog.remove());
+  $("[data-fixed-close]", dialog).onclick = () => closeModal(dialog);
+  markFixedSeen();
+  dialog.showModal();
+}
+
 function fixButtons(j, i) {
   const type = TYPE_OF[j.title];
-  const issueBtn = state.issueReport && j.issue_check?.items?.length
-    ? `<button class="btn small" data-history-issue="${i}">${j.issue_check.reported ? "已上报" : "上报问题"}</button>` : "";
+  // On a site the problem is already recorded: say where it is. A settled one links to 适配进度; an open one opens
+  // the check, where a note can still be added. Locally (nothing recorded) it is the plain report button.
+  const known = reportOf(j.issue_check?.fingerprint);
+  const word = known && ADAPT_STATUS[known.status]?.[1];
+  const issueBtn = !(state.issueReport && j.issue_check?.items?.length) ? ""
+    : word && (known.status === "resolved" || known.status === "ignored") ? `<button class="btn small" data-go="#/adapt">${word}</button>`
+    : `<button class="btn small" data-history-issue="${i}">${word || (j.issue_check.reported ? "已上报" : "上报问题")}</button>`;
   // An update stopped it and it was not restarted on its own (answering, or interrupted too long ago).
   if (j.state === "stopped" && j.summary === "更新时中断" && i === state.history.findIndex((x) => x.course === j.course && x.title === j.title)) {
     return type === "answer" ? `<button class="btn small" data-go="#/course/${j.platform}/${j.course}/answer">重新作答</button>`
@@ -3661,6 +3793,10 @@ async function refreshState(catchUp = false) {
     }
     state.jobs = live;
     state.siteJobs = typeof data.site_jobs === "number" ? data.site_jobs : 0;
+    if (adaptVisible() && state.myReports === null && !state.myReportsLoading) {
+      state.myReportsLoading = true;
+      loadMyReports().then(() => { state.myReportsLoading = false; renderSidebar(); setTimeout(noticeFixed, 1500); });
+    }
     for (const job of live) markLive(key(job.platform, job.course));
     for (const p of state.platforms) if (!p.logged_in) { delete state.courses[p.id]; forgetPlatform(p.id); }
     // Signed in from another tab or device: this tab has no course list for it yet. Not awaited: readCourses
@@ -3814,7 +3950,11 @@ function route(event) {
   renderPlayer();
   scrollTo({ top: 0, behavior: "instant" });
   if (name === "admin") { if (session.user?.role === "admin") VIEWS.admin(false, a); else go("#/settings"); }
-  else if (name === "jobs") { VIEWS.jobs(a); if (a === "all" && session.user?.role === "admin") loadSiteJobs(); }
+  else if (name === "jobs") {
+    VIEWS.jobs(a);
+    if (a === "all" && session.user?.role === "admin") loadSiteJobs();
+    else if (adaptVisible()) loadMyReports().then(() => { if (state.view === "#/jobs") VIEWS.jobs(a); });
+  }
   else if (name === "profile") { state.accountEdit = state.passwordSent = null; VIEWS.profile(); }
   else if (name === "settings") { state.accountEdit = state.passwordSent = null; VIEWS.settings(a); }
   else if (name === "course") { VIEWS.course(a, decodeURIComponent(b || ""), c); recheckWaiting(); }
