@@ -11,6 +11,7 @@ from core.task_capabilities import task_availability, task_type_label
 from core.task_metrics import completion_with_score, score_text
 from mooc.exam_api import ExamAPI, ExamError
 from mooc.paper import paper_display_name, paper_exam_id
+from zyk.exam_api import ZykExamAPI
 from zhs.answer import catalog
 from zhs.api import CaptchaRequired
 from web.errors import HttpError
@@ -28,9 +29,9 @@ def _task_id(pid, item, category):
     return "%s-%s" % (category, re.sub(r"[^\w-]", "_", paper_exam_id(item)))
 
 
-def _mooc_catalog(client, row):
-    """MOOC homework, exams and quizzes with their completion state, read in parallel."""
-    api = ExamAPI(client)
+def _mooc_catalog(client, row, api_cls=ExamAPI):
+    """MOOC/ZYK homework, exams and quizzes with their completion state, read in parallel."""
+    api = api_cls(client)
 
     def status(exam_id):
         try:
@@ -180,7 +181,10 @@ class Courses:
         pid = platform.id
         client = self.app.client(platform)
         try:
-            entries = catalog(client, row) if pid == "zhs" else _mooc_catalog(client, row)
+            entries = (
+                catalog(client, row) if pid == "zhs"
+                else _mooc_catalog(client, row, ZykExamAPI if pid == "zyk" else ExamAPI)
+            )
         except AuthenticationExpired:
             raise self.app.expire(platform)
         except CaptchaRequired as exc:
@@ -210,10 +214,10 @@ class Courses:
             kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else task_type_label(item, category)
             status_label = ("已提交" if done else availability.label or ("未开考" if item.get("_start") else None)
                             or STATUS_LABEL.get(item.get("_completion_status"), "未作答"))
-            unknown_mooc_type = pid == "mooc" and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")
+            unknown_mooc_type = pid in ("mooc", "zyk") and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")
             if (not availability.available and availability.label in diagnostic_labels) or unknown_mooc_type:
                 field_keys = ("id", "examId", "categoryId", "typeId", "questionSettingMethod",
-                              "status", "answerCount", "startTime", "endTime", "tjzt", "score") if pid == "mooc" else (
+                              "status", "answerCount", "startTime", "endTime", "tjzt", "score") if pid in ("mooc", "zyk") else (
                               "id", "startTime", "endTime", "score", "answerCount", "frequency", "zhs", "_entry")
                 logger.warning(
                     "发现未适配或受限试卷 · %s · 课程「%s」（%s）· 试卷「%s」（%s）· 状态：%s · 原因：%s · 原始字段：%s",

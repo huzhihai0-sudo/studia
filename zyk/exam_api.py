@@ -1,0 +1,287 @@
+"""Exam, homework, and quiz API for 智慧职教资源库 (zyk.icve.com.cn)."""
+import base64
+import json
+import math
+import re
+import time
+from urllib.parse import quote
+
+import requests
+
+from core.api_client import READ_PAUSES
+from core.exam_errors import ExamError, ExamServiceError, TaskUnavailableError
+from core.log import Logger
+from core.observability.events import record_upstream_failure
+from zyk.api import encrypt_zyk_payload
+
+logger = Logger(__name__).get_log()
+
+DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
+
+
+def _paper_number(item):
+    match = re.search(r"\d+|[零一二三四五六七八九十]+", str(item.get("name") or ""))
+    if not match:
+        return math.inf
+    text = match.group()
+    if text.isdigit():
+        return int(text)
+    if "十" in text:
+        tens, _, ones = text.partition("十")
+        return DIGITS.get(tens[-1:], 1) * 10 + DIGITS.get(ones[:1], 0)
+    return int("".join(str(DIGITS[c]) for c in text))
+
+
+def _passing(error):
+    error.passing = True
+    return error
+
+
+def _checked_list(payload):
+    if isinstance(payload, list):
+        if not all(isinstance(x, dict) for x in payload):
+            raise ExamError("平台列表包含未知数据")
+        return payload
+    if isinstance(payload, dict):
+        for key in ("rows", "list", "records", "data", "result"):
+            value = payload.get(key)
+            if isinstance(value, (list, dict)):
+                return _checked_list(value)
+    raise ExamError("平台列表结构未知，停止处理")
+
+
+_TYPE_NAME_TO_ID = {
+    "单选题": 1,
+    "单项选择题": 1,
+    "多选题": 2,
+    "多项选择题": 2,
+    "判断题": 3,
+    "是非题": 3,
+    "填空题": 4,
+    "问答题": 6,
+    "简答题": 6,
+    "论述题": 6,
+    "主观题": 6,
+}
+
+
+def _normalize_question_types(questions):
+    for q in questions or ():
+        if not isinstance(q, dict):
+            continue
+        tname = str(q.get("typeName") or q.get("questionTypeName") or "").strip()
+        if tname in _TYPE_NAME_TO_ID:
+            q["typeId"] = _TYPE_NAME_TO_ID[tname]
+        if isinstance(q.get("questionSubList"), list):
+            _normalize_question_types(q["questionSubList"])
+
+
+def _unwrap_paper(payload):
+    if not isinstance(payload, dict):
+        return {}
+    if "questions" in payload or "mocPaperDto" in payload:
+        return payload
+    for key in ("data", "results", "result", "paper"):
+        val = payload.get(key)
+        if isinstance(val, dict):
+            if "questions" in val or "mocPaperDto" in val:
+                return val
+            for k2 in ("data", "paper", "mocPaperDto"):
+                inner = val.get(k2)
+                if isinstance(inner, dict):
+                    return inner
+    return payload
+
+
+class ZykExamAPI:
+    def __init__(self, client, session=None):
+        self.user_id = client.user_id
+        self.base_url = client.default_base_url.rstrip("/")
+        self.session = session or requests.Session()
+        self.session.headers.update({"Authorization": "Bearer " + (client.access_token or "")})
+
+    def request(self, method, endpoint, *, read="", **kwargs):
+        if endpoint == "/course/exam/record/getInfo":
+            try:
+                return self._request(method, "/teacher/taskExamProblemRecord/examRecordPaperList", read="", **kwargs)
+            except ExamError:
+                return {"code": 200, "data": {}}
+        for pause in (READ_PAUSES if read else ()) + (None,):
+            try:
+                return self._request(method, endpoint, read, **kwargs)
+            except ExamError as error:
+                passing = getattr(error, "passing", False)
+                if not passing or pause is None:
+                    if read and passing:
+                        raise ExamError("%s；连读 %d 次都没成功，请稍后重试" % (error, len(READ_PAUSES) + 1)) from None
+                    raise
+                logger.info("%s没读到（%s），%.1f 秒后再读", read, error, pause)
+                time.sleep(pause)
+
+    def _request(self, method, endpoint, read="", **kwargs):
+        url = self.base_url + endpoint
+        t0 = time.monotonic()
+        try:
+            response = self.session.request(method, url, timeout=30, allow_redirects=False, **kwargs)
+        except requests.RequestException as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            record_upstream_failure(
+                logger, platform="ZYK", method=method, url=url,
+                message=type(exc).__name__, elapsed_ms=elapsed_ms,
+            )
+            raise _passing(ExamServiceError("网络错误：连不上资源库")) from None
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if response.status_code == 429:
+            raise ExamServiceError("平台请求过于频繁，请稍后重试（HTTP 429）")
+        if response.status_code in (401, 403):
+            raise ExamServiceError("平台登录失效或无权访问（HTTP %s）" % response.status_code)
+        if response.status_code >= 500:
+            raise _passing(ExamError("平台返回 HTTP %s" % response.status_code))
+        if response.status_code != 200:
+            raise ExamError("平台返回 HTTP %s" % response.status_code)
+        try:
+            payload = response.json()
+        except ValueError:
+            raise _passing(ExamError("平台返回非 JSON 数据")) from None
+        if isinstance(payload, dict) and str(payload.get("code")) in ("401", "429"):
+            raise ExamServiceError("平台登录失效或请求受限（code=%s）" % payload["code"])
+        if (method == "GET" and endpoint in ("/teacher/exam/paper", "/teacher/homeworkExam/paper")
+                and isinstance(payload, dict) and "code" not in payload
+                and isinstance(payload.get("questions"), list)):
+            return payload
+        if not isinstance(payload, dict) or str(payload.get("code")) != "200":
+            code = payload.get("code") if isinstance(payload, dict) else "unknown"
+            msg = str(payload.get("msg") or "").strip()[:60] if isinstance(payload, dict) else ""
+            logger.warning(
+                "资源库试卷接口异常：%s %s · HTTP %s · code=%s · keys=%s · body=%s",
+                method, url, response.status_code, code,
+                list(payload.keys())[:12] if isinstance(payload, dict) else type(payload).__name__,
+                response.text.strip()[:300],
+            )
+            if read:
+                error = ExamError("资源库返回 code=%s%s" % (code, "（%s）" % msg if msg else ""))
+                raise _passing(error) if str(code) == "500" else error
+            raise ExamError("平台拒绝请求（code=%s%s）；请在网页检查开放时间、权限及作答条件" % (code, "：" + msg if msg else ""))
+        return payload
+
+    def catalog(self, course, category):
+        items, seen = [], set()
+        info_id = course.get("courseInfoId") or course.get("id")
+        course_id = course.get("courseId") or ""
+        for page in range(1, 101):
+            result = self.request("GET", "/teacher/homeworkExam/answeredExamList", read="试卷列表", params={
+                "courseInfoId": info_id,
+                "courseId": course_id,
+                "categoryId": str(category),
+                "flag": "1",
+                "pageNum": page,
+                "pageSize": 100,
+            })
+            rows = _checked_list(result)
+            fresh = [x for x in rows if str(x.get("id") or x.get("examId")) not in seen]
+            if rows and not fresh:
+                raise ExamError("试卷列表分页重复，停止处理")
+            for row in fresh:
+                seen.add(str(row.get("id") or row.get("examId")))
+                items.append(row)
+            if len(rows) < 100:
+                return sorted(items, key=_paper_number)
+        raise ExamError("试卷列表超过分页上限")
+
+    def records(self, exam_id):
+        if not self.user_id:
+            raise ExamError("无法确认当前登录用户 ID")
+        result = self.request("GET", "/teacher/exam/record/list", read="作答记录",
+                              params={"examId": exam_id, "studentId": self.user_id})
+        recs = _checked_list(result)
+        if not recs:
+            try:
+                alt = self.request("GET", "/teacher/myAchievements/selectTaskExamRecord", read="作答记录",
+                                   params={"examId": exam_id, "studentId": self.user_id})
+                recs = _checked_list(alt)
+            except ExamError:
+                pass
+        return recs
+
+    def completion_status(self, exam_id):
+        if not exam_id:
+            return "unknown"
+        records = self.records(exam_id)
+        if not records:
+            return "not_started"
+        statuses = {str(record.get("status")) for record in records}
+        if "2" in statuses:
+            return "submitted"
+        if statuses == {"0"}:
+            return "draft"
+        return "unknown"
+
+    def paper(self, exam_id):
+        res = None
+        try:
+            res = _unwrap_paper(self.request("GET", "/teacher/exam/paper", params={"id": exam_id, "groupId": ""}))
+        except ExamError:
+            res = None
+        if not isinstance(res, dict) or not res.get("questions"):
+            res = _unwrap_paper(self.request("GET", "/teacher/homeworkExam/paper", params={"id": exam_id}))
+        if isinstance(res, dict):
+            had_task = bool(res.get("taskExamRecord"))
+            logger.info(
+                "资源库读取试卷结构：exam_id=%s · duration=%s · surplusSecond=%s · tjzt=%s · taskExamRecord=%s",
+                exam_id, res.get("duration"), res.get("surplusSecond"), res.get("tjzt"),
+                {k: res["taskExamRecord"].get(k) for k in ("id", "status", "userId", "studentId")}
+                if isinstance(res.get("taskExamRecord"), dict) else res.get("taskExamRecord"),
+            )
+            if res.get("questions"):
+                _normalize_question_types(res["questions"])
+            if res.get("questions") and not had_task:
+                res["taskExamRecord"] = {
+                    "id": str(res.get("id") or exam_id),
+                    "status": "0",
+                    "userId": self.user_id,
+                }
+                if res.get("surplusSecond") in (0, "0"):
+                    res["surplusSecond"] = None
+            elif not res.get("duration") and res.get("surplusSecond") in (0, "0"):
+                res["surplusSecond"] = None
+        return res
+
+    def heartbeat(self, course, exam_id, task_id, seconds):
+        return None
+
+    def submit(self, payload):
+        body = dict(payload)
+        if body.get("id") and str(body.get("id")) == str(body.get("examId")):
+            body.pop("id", None)
+        if self.user_id and not body.get("userId"):
+            body["userId"] = self.user_id
+        body.setdefault("status", "2")
+        cat = str(body.get("categoryId") or "")
+        endpoint = "/teacher/homeworkExam/add" if cat in ("1", "2") else "/teacher/exam/record"
+        res = self.request(
+            "POST",
+            endpoint,
+            data=encrypt_zyk_payload(body),
+            headers={"Content-Type": "text/plain"},
+        )
+        logger.info("资源库交卷响应：%s · exam_id=%s · res=%s", endpoint, body.get("examId"), str(res)[:200])
+        return res
+
+    def verify_submitted(self, exam_id, task_id):
+        recs = []
+        for attempt in range(3):
+            recs = self.records(exam_id)
+            if any(
+                str(x.get("status")) in ("1", "2")
+                and (str(x.get("id") or x.get("taskId") or "") == str(task_id) or str(x.get("examId") or "") == str(exam_id))
+                for x in recs
+            ):
+                return True
+            if attempt < 2:
+                time.sleep(1)
+        logger.warning(
+            "资源库交卷回查未确认：exam_id=%s · task_id=%s · records=%s",
+            exam_id, task_id,
+            [{k: r.get(k) for k in ("id", "taskId", "examId", "status")} for r in recs[:5]],
+        )
+        return False

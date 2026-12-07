@@ -73,6 +73,7 @@ MOOC_UNIT_RULES = {
     "网页": _METADATA,
     "演示文稿": _METADATA,
     "office": _METADATA,
+    "studytask": _METADATA,
 }
 
 

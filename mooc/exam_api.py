@@ -12,6 +12,7 @@ from urllib.parse import quote
 import requests
 
 from core.api_client import READ_PAUSES
+from core.exam_errors import ExamError, ExamServiceError, TaskUnavailableError
 from core.log import Logger
 from core.observability.events import record_upstream_failure
 from mooc.paper import unwrap_paper
@@ -33,22 +34,6 @@ def paper_number(item):
         tens, _, ones = text.partition("十")
         return DIGITS.get(tens[-1:], 1) * 10 + DIGITS.get(ones[:1], 0)
     return int("".join(str(DIGITS[c]) for c in text))
-
-
-class ExamError(RuntimeError):
-    pass
-
-
-class ExamServiceError(ExamError):
-    """Authentication, rate limits or unavailable transport affect the queue."""
-
-
-class TaskUnavailableError(ExamError):
-    """The catalog window/type forbids opening this task; other tasks may run."""
-
-    def __init__(self, message, failure_class="eligibility"):
-        super().__init__(message)
-        self.failure_class = failure_class or "eligibility"
 
 
 def _passing(error):

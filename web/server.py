@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import core.log
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
+from zyk.exam_api import ZykExamAPI
 from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
@@ -911,7 +912,8 @@ class Studia:
                     memory=self.memory or ZhsAnswerMemory(Path(self.store.path).parent / "zhs-answers.json"))
             else:
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
-                runner = AnswerRunner(ExamAPI(self.client(platform)), ai, output_dir=self.reports_dir,
+                exam_api = ZykExamAPI(self.client(platform)) if platform.id == "zyk" else ExamAPI(self.client(platform))
+                runner = AnswerRunner(exam_api, ai, output_dir=self.reports_dir,
                                       auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
                                       memory=self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json"))
             names = [(item.get("name") if platform.id == "zhs" else paper_display_name(item)) or "试卷" for _, item, _ in selected]
@@ -955,7 +957,7 @@ class Studia:
                         kind_label = ("作业" if category == 1 else "考试") if platform.id == "zhs" else task_type_label(item, category)
                         field_keys = (
                             ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount")
-                            if platform.id == "mooc"
+                            if platform.id in ("mooc", "zyk")
                             else ("id", "answerCount", "frequency", "zhs")
                         )
                         fields = core.log.summarize_fields(item, keys=field_keys)
@@ -1014,7 +1016,7 @@ class Studia:
 class _EventLogHandler(logging.Handler):
     """Forward course and answer log lines (already redacted at the source) to the page."""
 
-    PREFIXES = ("zhs.", "mooc.", "core.log", "core.answer_memory", "ai.")
+    PREFIXES = ("zhs.", "mooc.", "zyk.", "core.log", "core.answer_memory", "ai.")
 
     def __init__(self, app=None):
         super().__init__(logging.INFO)
