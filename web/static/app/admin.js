@@ -183,7 +183,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const enabled = data.reports?.enabled !== false;
     const STATUS_META = Object.fromEntries(Object.entries(ADAPT_STATUS).map(([k, [, word]]) => [k, [{ open: "wait", fixing: "blue" }[k] || "", word]]));
     const TIMELINE_WORD = { open: "发现", fixing: "处理中", resolved: "已修好", ignored: "不支持" };
-    const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树" };
+    const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树", zyk: "资源库" };
     const gapTagOf = (platform, item) => `${platform}|${item?.kind || item?.code || "job_error"}`;
     const gapOptions = [];
     const seenGap = new Set();

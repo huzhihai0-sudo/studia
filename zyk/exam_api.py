@@ -4,6 +4,7 @@ import json
 import math
 import re
 import time
+import uuid
 from urllib.parse import quote
 
 import requests
@@ -93,27 +94,53 @@ def _unwrap_paper(payload):
     return payload
 
 
+def _is_untimed_paper(res):
+    """Return True only when the paper explicitly indicates no time limit."""
+    if not isinstance(res, dict):
+        return False
+    for key in ("limitTime", "timeLimit", "answerTime"):
+        val = res.get(key)
+        if val not in (None, "", 0, "0", False):
+            return False
+    return "duration" in res and res.get("duration") in (0, "0")
+
+
+def _extract_record_id(res):
+    if not isinstance(res, dict):
+        return None
+    data = res.get("data")
+    if isinstance(data, dict):
+        val = data.get("id") or data.get("taskId")
+        if val not in (None, "") and not isinstance(val, bool):
+            return str(val)
+    elif data not in (None, "") and not isinstance(data, (bool, list)):
+        return str(data)
+    return None
+
+
 class ZykExamAPI:
     def __init__(self, client, session=None):
         self.user_id = client.user_id
         self.base_url = client.default_base_url.rstrip("/")
         self.session = session or requests.Session()
         self.session.headers.update({"Authorization": "Bearer " + (client.access_token or "")})
+        self._synthetic_tasks = {}
+        self._pre_submit = {}
+        self._submitted_record_ids = {}
 
     def request(self, method, endpoint, *, read="", **kwargs):
         if endpoint == "/course/exam/record/getInfo":
-            try:
-                return self._request(method, "/teacher/taskExamProblemRecord/examRecordPaperList", read="", **kwargs)
-            except ExamError:
-                return {"code": 200, "data": {}}
+            endpoint = "/teacher/taskExamProblemRecord/examRecordPaperList"
+            read = read or "作答记录"
         for pause in (READ_PAUSES if read else ()) + (None,):
             try:
                 return self._request(method, endpoint, read, **kwargs)
             except ExamError as error:
                 passing = getattr(error, "passing", False)
                 if not passing or pause is None:
-                    if read and passing:
-                        raise ExamError("%s；连读 %d 次都没成功，请稍后重试" % (error, len(READ_PAUSES) + 1)) from None
+                    if read:
+                        tried = "，连读 %d 次都没成功" % (len(READ_PAUSES) + 1) if passing else ""
+                        raise type(error)("%s读取失败：%s%s，请稍后重试" % (read, error, tried)) from None
                     raise
                 logger.info("%s没读到（%s），%.1f 秒后再读", read, error, pause)
                 time.sleep(pause)
@@ -195,12 +222,9 @@ class ZykExamAPI:
                               params={"examId": exam_id, "studentId": self.user_id})
         recs = _checked_list(result)
         if not recs:
-            try:
-                alt = self.request("GET", "/teacher/myAchievements/selectTaskExamRecord", read="作答记录",
-                                   params={"examId": exam_id, "studentId": self.user_id})
-                recs = _checked_list(alt)
-            except ExamError:
-                pass
+            alt = self.request("GET", "/teacher/myAchievements/selectTaskExamRecord", read="作答记录",
+                               params={"examId": exam_id, "studentId": self.user_id})
+            recs = _checked_list(alt)
         return recs
 
     def completion_status(self, exam_id):
@@ -235,14 +259,14 @@ class ZykExamAPI:
             if res.get("questions"):
                 _normalize_question_types(res["questions"])
             if res.get("questions") and not had_task:
+                synthetic_id = "zyk-new-%s" % uuid.uuid4().hex[:12]
+                self._synthetic_tasks[synthetic_id] = str(exam_id)
                 res["taskExamRecord"] = {
-                    "id": str(res.get("id") or exam_id),
+                    "id": synthetic_id,
                     "status": "0",
                     "userId": self.user_id,
                 }
-                if res.get("surplusSecond") in (0, "0"):
-                    res["surplusSecond"] = None
-            elif not res.get("duration") and res.get("surplusSecond") in (0, "0"):
+            if res.get("surplusSecond") in (0, "0") and _is_untimed_paper(res):
                 res["surplusSecond"] = None
         return res
 
@@ -251,7 +275,20 @@ class ZykExamAPI:
 
     def submit(self, payload):
         body = dict(payload)
-        if body.get("id") and str(body.get("id")) == str(body.get("examId")):
+        raw_task_id = str(body.get("id") or "")
+        exam_id = str(body.get("examId") or "")
+        is_synthetic = raw_task_id in self._synthetic_tasks or raw_task_id.startswith("zyk-new-")
+        if is_synthetic:
+            body.pop("id", None)
+            pre_recs = self.records(exam_id)
+            pre_submitted = [r for r in pre_recs if str(r.get("status")) in ("1", "2")]
+            pre_ids = {
+                str(r.get("id") or r.get("taskId"))
+                for r in pre_submitted
+                if r.get("id") or r.get("taskId")
+            }
+            self._pre_submit[raw_task_id] = (pre_ids, len(pre_submitted))
+        elif body.get("id") and str(body.get("id")) == exam_id:
             body.pop("id", None)
         if self.user_id and not body.get("userId"):
             body["userId"] = self.user_id
@@ -264,19 +301,38 @@ class ZykExamAPI:
             data=encrypt_zyk_payload(body),
             headers={"Content-Type": "text/plain"},
         )
+        if raw_task_id:
+            created_id = _extract_record_id(res)
+            if created_id:
+                self._submitted_record_ids[raw_task_id] = created_id
         logger.info("资源库交卷响应：%s · exam_id=%s · res=%s", endpoint, body.get("examId"), str(res)[:200])
         return res
 
     def verify_submitted(self, exam_id, task_id):
+        task_key = str(task_id or "")
+        expected_id = self._submitted_record_ids.get(task_key)
+        is_synthetic = task_key in self._synthetic_tasks or task_key.startswith("zyk-new-")
+        pre_snapshot = self._pre_submit.get(task_key)
         recs = []
         for attempt in range(3):
             recs = self.records(exam_id)
-            if any(
-                str(x.get("status")) in ("1", "2")
-                and (str(x.get("id") or x.get("taskId") or "") == str(task_id) or str(x.get("examId") or "") == str(exam_id))
-                for x in recs
-            ):
-                return True
+            submitted = [x for x in recs if str(x.get("status")) in ("1", "2")]
+            if expected_id:
+                if any(str(x.get("id") or x.get("taskId") or "") == expected_id for x in submitted):
+                    return True
+            elif is_synthetic:
+                if pre_snapshot is not None:
+                    pre_ids, pre_count = pre_snapshot
+                    cur_ids = {
+                        str(x.get("id") or x.get("taskId"))
+                        for x in submitted
+                        if x.get("id") or x.get("taskId")
+                    }
+                    if (cur_ids - pre_ids) or (not cur_ids and len(submitted) > pre_count):
+                        return True
+            else:
+                if task_key and any(str(x.get("id") or x.get("taskId") or "") == task_key for x in submitted):
+                    return True
             if attempt < 2:
                 time.sleep(1)
         logger.warning(

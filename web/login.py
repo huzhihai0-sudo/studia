@@ -56,25 +56,43 @@ class Login:
             return
         self.finish_browser(platform.id, token)
 
+    def _browser_platforms(self):
+        return [p for p in self.app.platforms.values() if p.spec["login"] == "browser"]
+
+    def _connect_browser(self, platform, token):
+        client = platform.spec["api"](token=token)
+        if not client.access_token:
+            raise PlatformUnavailable("未获取有效的平台登录状态，请重试")
+        client.my_course_list(page_size=9999, strict=True)
+        self.app.drop(platform)
+        platform.client = client
+        self.app.store.save_session(platform.id, client)
+        return client
+
     def finish_browser(self, pid, token):
         platform = self.app.platform(pid)
         if platform.login is None:
             platform.login = {"status": "waiting", "message": ""}
         state = platform.login
         try:
-            client = platform.spec["api"](token=token)
-            if not client.access_token:
-                raise PlatformUnavailable("未获取有效的平台登录状态，请重试")
-            client.my_course_list(page_size=9999, strict=True)
-            self.app.drop(platform)
-            platform.client = client
-            self.app.store.save_session(platform.id, client)
-            state.update(status="done", message="登录成功")
+            self._connect_browser(platform, token)
             logger.info("%s%s 登录成功", self.app.who(), platform.spec["name"])
-            self.app.publish({"type": "account"})
         except Exception as exc:
             logger.exception("%s%s 浏览器登录失败", self.app.who(), platform.spec["name"])
             state.update(status="failed", message=str(exc) or "登录失败")
+            return
+        for other in self._browser_platforms():
+            if other.id == platform.id:
+                continue
+            try:
+                self._connect_browser(other, token)
+                if other.login is not None:
+                    other.login.update(status="done", message="登录成功")
+                logger.info("%s%s 登录成功（联动职教云）", self.app.who(), other.spec["name"])
+            except Exception as exc:
+                logger.warning("%s%s 联动登录失败：%s", self.app.who(), other.spec["name"], exc)
+        state.update(status="done", message="登录成功")
+        self.app.publish({"type": "account"})
 
     def status(self, pid, qid=""):
         platform = self.app.platform(pid)
@@ -173,12 +191,14 @@ class Login:
 
     def logout(self, pid):
         platform = self.app.platform(pid)
+        targets = self._browser_platforms() if platform.spec["login"] == "browser" else [platform]
         with self.app.lock:  # under the lock so save_sessions() cannot write the old cookies back in between
-            self.app.drop(platform)
-            self.app.store.clear_session(pid)
-            if pid == "zhs":
-                self.app.store.set(PASSPORT_LAPSED, None)
-                self.app.store.set("zhs_signed_in_at", None)
-        logger.info("%s%s 退出登录", self.app.who(), platform.spec["name"])
+            for target in targets:
+                self.app.drop(target)
+                self.app.store.clear_session(target.id)
+                if target.id == "zhs":
+                    self.app.store.set(PASSPORT_LAPSED, None)
+                    self.app.store.set("zhs_signed_in_at", None)
+        logger.info("%s%s 退出登录", self.app.who(), "职教云" if platform.spec["login"] == "browser" else platform.spec["name"])
         self.app.publish({"type": "account"})
         return {}

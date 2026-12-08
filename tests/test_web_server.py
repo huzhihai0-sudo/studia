@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from core.auth import PlatformUnavailable
+from core.exam_errors import ExamError
 from core.reporting import ProgressEvent
 from core.settings import SettingsStore
 from web.platforms import PLATFORMS
@@ -50,7 +51,7 @@ class WebServerTest(unittest.TestCase):
         status, body = self.request("GET", "/api/state")
         self.assertEqual(status, 200)
         state = json.loads(body)
-        self.assertEqual([p["id"] for p in state["platforms"]], ["mooc", "zhs"])
+        self.assertEqual([p["id"] for p in state["platforms"]], ["mooc", "zhs", "zyk"])
         self.assertFalse(any(p["logged_in"] for p in state["platforms"]))
         self.assertEqual(state["jobs"], [])
 
@@ -607,13 +608,47 @@ class WebServerTest(unittest.TestCase):
         client = Mock(access_token="cookies")
         client.my_course_list.return_value = {"rows": []}
         app = Studia(self.app.store, oauth_url=lambda pid, here=False: "https://sso.example/")
-        with patch.dict(PLATFORMS["mooc"], {"api": lambda **kw: client}):
+        with patch.dict(PLATFORMS["mooc"], {"api": lambda **kw: client}), \
+                patch.dict(PLATFORMS["zyk"], {"api": lambda **kw: Mock(access_token="zyk-cookies", my_course_list=Mock(return_value={"rows": []}))}):
             app.login.start("mooc")
             app.login.finish_browser("mooc", "token")
         app.login.logout("mooc")
         with self.assertRaises(HttpError) as caught:
             app.login.status("mooc")
         self.assertEqual(caught.exception.status, 409)
+
+    def test_zjy_browser_login_connects_both_mooc_and_zyk_and_logout_clears_both(self):
+        mooc_client = Mock(access_token="mooc-tok")
+        mooc_client.my_course_list.return_value = {"rows": []}
+        zyk_client = Mock(access_token="zyk-tok")
+        zyk_client.my_course_list.return_value = {"rows": []}
+        app = Studia(self.app.store, oauth_url=lambda pid, here=False: "https://sso.example/")
+        with patch.dict(PLATFORMS["mooc"], {"api": lambda **kw: mooc_client}), \
+                patch.dict(PLATFORMS["zyk"], {"api": lambda **kw: zyk_client}):
+            app.login.start("mooc")
+            app.login.finish_browser("mooc", "shared-sso-token")
+        self.assertTrue(app.logged_in(app.platforms["mooc"]))
+        self.assertTrue(app.logged_in(app.platforms["zyk"]))
+        self.assertIs(app.platforms["mooc"].client, mooc_client)
+        self.assertIs(app.platforms["zyk"].client, zyk_client)
+
+        app.login.logout("mooc")
+        self.assertFalse(app.logged_in(app.platforms["mooc"]))
+        self.assertFalse(app.logged_in(app.platforms["zyk"]))
+
+    def test_failed_record_read_shows_read_failed_not_not_started(self):
+        platform = self.app.platforms["zyk"]
+        row = {"courseName": "数据结构", "courseId": "c1", "courseInfoId": "ci1"}
+        platform.rows, platform.client = [row], Mock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
+        fake_api = Mock()
+        fake_api.catalog.side_effect = lambda r, cat: [{"id": "e1", "name": "第一次作业"}] if cat == 1 else []
+        fake_api.completion_status.side_effect = ExamError("作答记录读取失败")
+        with patch("web.courses.ZykExamAPI", return_value=fake_api):
+            status, body = self.request("GET", "/api/platforms/zyk/tasks?course=c1")
+        self.assertEqual(status, 200)
+        tasks = json.loads(body)["tasks"]
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["status"], "读取失败")
 
 
 if __name__ == "__main__":

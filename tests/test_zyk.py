@@ -1,6 +1,7 @@
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+from core.exam_errors import ExamError
 from core.util import parse_duration
 from zyk.exam_api import ZykExamAPI
 from zyk.main import ZykHandler, course_units
@@ -87,6 +88,92 @@ class ZykRulesTest(unittest.TestCase):
         paper = api.paper("e1")
         self.assertEqual(paper["taskExamRecord"]["id"], "tr1")
         self.assertEqual(paper["questions"][0]["typeId"], 3)
+
+    def test_verify_submitted_does_not_false_positive_on_old_submission(self):
+        client = MagicMock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
+        api = ZykExamAPI(client, session=MagicMock())
+        # Previous submission exists for exam e1 (id="old-rec"), current attempt is "new-rec"
+        api.records = MagicMock(return_value=[{"id": "old-rec", "examId": "e1", "status": "2"}])
+        with patch("zyk.exam_api.time.sleep"):
+            self.assertFalse(api.verify_submitted("e1", "new-rec"))
+            self.assertTrue(api.verify_submitted("e1", "old-rec"))
+
+    def test_synthetic_homework_redo_gets_unique_task_id_and_verifies_new_record(self):
+        client = MagicMock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
+        session = MagicMock()
+        api = ZykExamAPI(client, session=session)
+
+        def make_paper_resp():
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "id": "e1",
+                "duration": 0,
+                "surplusSecond": 0,
+                "questions": [{"id": "q1", "typeId": 1}],
+            }
+            return r
+
+        session.request.side_effect = [make_paper_resp(), make_paper_resp()]
+        p1 = api.paper("e1")
+        p2 = api.paper("e1")
+        t1 = p1["taskExamRecord"]["id"]
+        t2 = p2["taskExamRecord"]["id"]
+        self.assertNotEqual(t1, t2)
+        self.assertNotEqual(t1, "e1")
+        self.assertIsNone(p1["surplusSecond"])
+
+        # Simulate redo when an old submission already exists:
+        # 1) pre-submit snapshot has old-rec
+        # 2) submit succeeds on HTTP, but if no new record appears, verify_submitted must be False
+        api.records = MagicMock(return_value=[{"id": "old-rec", "examId": "e1", "status": "2"}])
+        resp_submit = MagicMock(status_code=200)
+        resp_submit.json.return_value = {"code": 200, "msg": "操作成功"}
+        session.request.side_effect = [resp_submit]
+        api.submit({"id": t2, "examId": "e1", "categoryId": 1, "taskExamProblemRecordList": []})
+        with patch("zyk.exam_api.time.sleep"):
+            self.assertFalse(api.verify_submitted("e1", t2))
+
+        # 3) once a new record appears, verify_submitted returns True
+        api.records = MagicMock(return_value=[
+            {"id": "old-rec", "examId": "e1", "status": "2"},
+            {"id": "new-rec", "examId": "e1", "status": "2"},
+        ])
+        self.assertTrue(api.verify_submitted("e1", t2))
+
+    def test_timed_paper_is_not_treated_as_untimed(self):
+        client = MagicMock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
+        session = MagicMock()
+        api = ZykExamAPI(client, session=session)
+
+        # Case 1: duration > 0 and surplusSecond == 0 without taskExamRecord -> stays 0
+        r1 = MagicMock(status_code=200)
+        r1.json.return_value = {"id": "e1", "duration": 60, "surplusSecond": 0, "questions": [{"id": "q1", "typeId": 1}]}
+        # Case 2: duration missing and surplusSecond == 0 -> stays 0
+        r2 = MagicMock(status_code=200)
+        r2.json.return_value = {"id": "e2", "surplusSecond": 0, "questions": [{"id": "q1", "typeId": 1}]}
+        # Case 3: duration == 0 explicitly -> normalized to None
+        r3 = MagicMock(status_code=200)
+        r3.json.return_value = {"id": "e3", "duration": 0, "surplusSecond": 0, "questions": [{"id": "q1", "typeId": 1}]}
+
+        session.request.side_effect = [r1, r2, r3]
+        self.assertEqual(api.paper("e1")["surplusSecond"], 0)
+        self.assertEqual(api.paper("e2")["surplusSecond"], 0)
+        self.assertIsNone(api.paper("e3")["surplusSecond"])
+
+    def test_records_fallback_failure_raises_instead_of_returning_empty(self):
+        client = MagicMock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
+        session = MagicMock()
+        api = ZykExamAPI(client, session=session)
+
+        empty_resp = MagicMock(status_code=200)
+        empty_resp.json.return_value = {"code": 200, "rows": []}
+        fail_resp = MagicMock(status_code=200, text='{"code": 500, "msg": "error"}')
+        fail_resp.json.return_value = {"code": 500, "msg": "error"}
+
+        session.request.side_effect = [empty_resp, fail_resp, fail_resp, fail_resp]
+        with patch("zyk.exam_api.time.sleep"):
+            with self.assertRaises(ExamError):
+                api.records("e1")
 
 
 if __name__ == "__main__":

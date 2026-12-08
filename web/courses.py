@@ -17,7 +17,7 @@ from zhs.api import CaptchaRequired
 from web.errors import HttpError
 from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features
 
-STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知"}
+STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知", "read_failed": "读取失败"}
 
 # Into the daily log file like the platform modules, so the admin's log export shows papers Studia cannot do yet.
 logger = core.log.Logger(__name__).get_log()
@@ -37,7 +37,7 @@ def _mooc_catalog(client, row, api_cls=ExamAPI):
         try:
             return api.completion_status(exam_id)
         except ExamError:
-            return "unknown"
+            return "read_failed"
 
     with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
         categories = (1, 2, 3)
@@ -183,7 +183,8 @@ class Courses:
         try:
             entries = (
                 catalog(client, row) if pid == "zhs"
-                else _mooc_catalog(client, row, ZykExamAPI if pid == "zyk" else ExamAPI)
+                else _mooc_catalog(client, row, api_cls=ZykExamAPI) if pid == "zyk"
+                else _mooc_catalog(client, row)
             )
         except AuthenticationExpired:
             raise self.app.expire(platform)
