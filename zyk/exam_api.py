@@ -129,12 +129,26 @@ class ZykExamAPI:
         self._submitted_record_ids = {}
 
     def request(self, method, endpoint, *, read="", **kwargs):
-        if endpoint == "/course/exam/record/getInfo":
+        is_get_info = endpoint == "/course/exam/record/getInfo"
+        if is_get_info:
             endpoint = "/teacher/taskExamProblemRecord/examRecordPaperList"
             read = read or "作答记录"
+            params = kwargs.get("params")
+            if isinstance(params, dict) and params.get("taskId"):
+                real_id = self._submitted_record_ids.get(str(params["taskId"]))
+                if real_id:
+                    kwargs = dict(kwargs, params={**params, "taskId": real_id})
         for pause in (READ_PAUSES if read else ()) + (None,):
             try:
-                return self._request(method, endpoint, read, **kwargs)
+                res = self._request(method, endpoint, read, **kwargs)
+                if is_get_info and isinstance(res, dict):
+                    data = res.get("data")
+                    if isinstance(data, list):
+                        _normalize_question_types(data)
+                        return {**res, "data": {"questions": data}}
+                    if isinstance(data, dict) and isinstance(data.get("questions"), list):
+                        _normalize_question_types(data["questions"])
+                return res
             except ExamError as error:
                 passing = getattr(error, "passing", False)
                 if not passing or pause is None:

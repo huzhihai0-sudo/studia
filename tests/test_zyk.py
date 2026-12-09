@@ -184,6 +184,22 @@ class ZykRulesTest(unittest.TestCase):
             with self.assertRaises(ExamError):
                 api.records("e1")
 
+    def test_get_info_normalizes_list_data_for_answer_memory(self):
+        client = MagicMock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
+        session = MagicMock()
+        api = ZykExamAPI(client, session=session)
+        api._submitted_record_ids["zyk-new-abc"] = "real-rec-1"
+
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "code": 200,
+            "data": [{"paperId": "q1", "typeId": 4, "typeName": "判断题", "answer": "1"}],
+        }
+        session.request.return_value = resp
+        res = api.request("GET", "/course/exam/record/getInfo", params={"taskId": "zyk-new-abc", "examId": "e1"})
+        self.assertEqual(res["data"]["questions"][0]["typeId"], 3)
+        self.assertEqual(session.request.call_args.kwargs["params"]["taskId"], "real-rec-1")
+
 
 if __name__ == "__main__":
     unittest.main()
