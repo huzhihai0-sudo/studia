@@ -193,12 +193,71 @@ class ZykRulesTest(unittest.TestCase):
         resp = MagicMock(status_code=200)
         resp.json.return_value = {
             "code": 200,
-            "data": [{"paperId": "q1", "typeId": 4, "typeName": "判断题", "answer": "1"}],
+            "data": [{
+                "paperId": "q1",
+                "typeId": 4,
+                "typeName": "判断题",
+                "dataJson": '[{"SortOrder":"A","Content":"正确"},{"SortOrder":"B","Content":"错误"}]',
+                "answer": "B",
+            }],
         }
         session.request.return_value = resp
         res = api.request("GET", "/course/exam/record/getInfo", params={"taskId": "zyk-new-abc", "examId": "e1"})
         self.assertEqual(res["data"]["questions"][0]["typeId"], 3)
+        self.assertEqual(res["data"]["questions"][0]["answer"], "0")
         self.assertEqual(session.request.call_args.kwargs["params"]["taskId"], "real-rec-1")
+
+    def test_submit_translates_judgement_answers_to_zyk_ab_codes(self):
+        import base64
+        import json
+        from Crypto.Cipher import AES
+        from Crypto.Util.Padding import unpad
+
+        client = MagicMock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
+        session = MagicMock()
+        api = ZykExamAPI(client, session=session)
+
+        resp_paper = MagicMock(status_code=200)
+        resp_paper.json.return_value = {
+            "id": "e1",
+            "duration": None,
+            "surplusSecond": 0,
+            "questions": [
+                {
+                    "id": "q_true",
+                    "typeId": 4,
+                    "typeName": "判断题",
+                    "dataJson": '[{"SortOrder":"A","Content":"正确"},{"SortOrder":"B","Content":"错误"}]',
+                },
+                {
+                    "id": "q_false",
+                    "typeId": 4,
+                    "typeName": "判断题",
+                    "dataJson": '[{"SortOrder":"A","Content":"正确"},{"SortOrder":"B","Content":"错误"}]',
+                },
+            ],
+        }
+        resp_submit = MagicMock(status_code=200)
+        resp_submit.json.return_value = {"code": 200, "msg": "rec-new-1"}
+        session.request.side_effect = [resp_paper, resp_submit]
+
+        paper = api.paper("e1")
+        task_id = paper["taskExamRecord"]["id"]
+        api.records = MagicMock(return_value=[])
+        api.submit({
+            "id": task_id,
+            "examId": "e1",
+            "categoryId": 1,
+            "taskExamProblemRecordList": [
+                {"questionNo": 0, "paperId": "q_true", "answer": "1"},
+                {"questionNo": 1, "paperId": "q_false", "answer": "0"},
+            ],
+        })
+        enc = session.request.call_args.kwargs["data"]
+        cipher = AES.new(b"djekiytolkijduey", AES.MODE_ECB)
+        sent = json.loads(unpad(cipher.decrypt(base64.b64decode(enc)), AES.block_size).decode("utf-8"))
+        self.assertEqual(sent["taskExamProblemRecordList"][0]["answer"], "A")
+        self.assertEqual(sent["taskExamProblemRecordList"][1]["answer"], "B")
 
 
 if __name__ == "__main__":

@@ -66,15 +66,68 @@ _TYPE_NAME_TO_ID = {
 }
 
 
-def _normalize_question_types(questions):
+def _judgement_mapping_from_question(q):
+    """Extract {'1': true_code, '0': false_code} for a ZYK judgement question."""
+    raw_arr = q.get("dataJson") or q.get("dataArr")
+    if isinstance(raw_arr, str):
+        try:
+            raw_arr = json.loads(raw_arr)
+        except ValueError:
+            raw_arr = None
+    true_code = false_code = None
+    if isinstance(raw_arr, list):
+        for item in raw_arr:
+            if not isinstance(item, dict):
+                continue
+            sort_order = item.get("SortOrder")
+            if sort_order in (None, ""):
+                continue
+            code = str(sort_order).strip()
+            content = str(item.get("Content") or "").strip()
+            if any(w in content for w in ("正确", "对", "是", "True", "true")):
+                true_code = code
+            elif any(w in content for w in ("错误", "错", "否", "False", "false")):
+                false_code = code
+    if true_code and false_code:
+        return {"1": true_code, "0": false_code}
+    # ZYK judgement questions use typeId=4 and grade against "A" (正确) / "B" (错误).
+    if str(q.get("typeId")) == "4":
+        return {"1": "A", "0": "B"}
+    return None
+
+
+def _normalize_question_types(questions, judgement_maps=None):
     for q in questions or ():
         if not isinstance(q, dict):
             continue
         tname = str(q.get("typeName") or q.get("questionTypeName") or "").strip()
         if tname in _TYPE_NAME_TO_ID:
+            if _TYPE_NAME_TO_ID[tname] == 3 and judgement_maps is not None:
+                mapping = _judgement_mapping_from_question(q)
+                qid = q.get("id") or q.get("paperId")
+                if mapping and qid not in (None, ""):
+                    judgement_maps[str(qid)] = mapping
             q["typeId"] = _TYPE_NAME_TO_ID[tname]
         if isinstance(q.get("questionSubList"), list):
-            _normalize_question_types(q["questionSubList"])
+            _normalize_question_types(q["questionSubList"], judgement_maps)
+
+
+def _normalize_memory_questions(questions):
+    for q in questions or ():
+        if not isinstance(q, dict):
+            continue
+        tname = str(q.get("typeName") or q.get("questionTypeName") or "").strip()
+        if tname in _TYPE_NAME_TO_ID:
+            if _TYPE_NAME_TO_ID[tname] == 3:
+                mapping = _judgement_mapping_from_question(q) or {"1": "A", "0": "B"}
+                ans = str(q.get("answer") or "").strip()
+                if ans == mapping["1"]:
+                    q["answer"] = "1"
+                elif ans == mapping["0"]:
+                    q["answer"] = "0"
+            q["typeId"] = _TYPE_NAME_TO_ID[tname]
+        if isinstance(q.get("questionSubList"), list):
+            _normalize_memory_questions(q["questionSubList"])
 
 
 def _unwrap_paper(payload):
@@ -127,6 +180,7 @@ class ZykExamAPI:
         self._synthetic_tasks = {}
         self._pre_submit = {}
         self._submitted_record_ids = {}
+        self._judgement_maps = {}
 
     def request(self, method, endpoint, *, read="", **kwargs):
         is_get_info = endpoint == "/course/exam/record/getInfo"
@@ -144,10 +198,10 @@ class ZykExamAPI:
                 if is_get_info and isinstance(res, dict):
                     data = res.get("data")
                     if isinstance(data, list):
-                        _normalize_question_types(data)
+                        _normalize_memory_questions(data)
                         return {**res, "data": {"questions": data}}
                     if isinstance(data, dict) and isinstance(data.get("questions"), list):
-                        _normalize_question_types(data["questions"])
+                        _normalize_memory_questions(data["questions"])
                 return res
             except ExamError as error:
                 passing = getattr(error, "passing", False)
@@ -270,7 +324,7 @@ class ZykExamAPI:
                 if isinstance(res.get("taskExamRecord"), dict) else res.get("taskExamRecord"),
             )
             if res.get("questions"):
-                _normalize_question_types(res["questions"])
+                _normalize_question_types(res["questions"], self._judgement_maps)
             if res.get("questions") and not had_task:
                 synthetic_id = "zyk-new-%s" % uuid.uuid4().hex[:12]
                 self._synthetic_tasks[synthetic_id] = str(exam_id)
@@ -305,6 +359,18 @@ class ZykExamAPI:
             body.pop("id", None)
         if self.user_id and not body.get("userId"):
             body["userId"] = self.user_id
+        records_list = body.get("taskExamProblemRecordList")
+        if isinstance(records_list, list) and self._judgement_maps:
+            mapped_records = []
+            for rec in records_list:
+                if isinstance(rec, dict):
+                    qid = str(rec.get("paperSubId") or rec.get("paperId") or "")
+                    jmap = self._judgement_maps.get(qid)
+                    ans = rec.get("answer")
+                    if jmap and str(ans) in jmap:
+                        rec = {**rec, "answer": jmap[str(ans)]}
+                mapped_records.append(rec)
+            body["taskExamProblemRecordList"] = mapped_records
         body.setdefault("status", "2")
         cat = str(body.get("categoryId") or "")
         endpoint = "/teacher/homeworkExam/add" if cat in ("1", "2") else "/teacher/exam/record"
