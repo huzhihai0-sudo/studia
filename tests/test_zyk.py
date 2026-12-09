@@ -194,7 +194,7 @@ class ZykRulesTest(unittest.TestCase):
         resp.json.return_value = {
             "code": 200,
             "data": [{
-                "paperId": "q1",
+                "id": "q1",
                 "typeId": 4,
                 "typeName": "判断题",
                 "dataJson": '[{"SortOrder":"A","Content":"正确"},{"SortOrder":"B","Content":"错误"}]',
@@ -203,6 +203,7 @@ class ZykRulesTest(unittest.TestCase):
         }
         session.request.return_value = resp
         res = api.request("GET", "/course/exam/record/getInfo", params={"taskId": "zyk-new-abc", "examId": "e1"})
+        self.assertEqual(res["data"]["questions"][0]["paperId"], "q1")
         self.assertEqual(res["data"]["questions"][0]["typeId"], 3)
         self.assertEqual(res["data"]["questions"][0]["answer"], "0")
         self.assertEqual(session.request.call_args.kwargs["params"]["taskId"], "real-rec-1")

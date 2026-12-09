@@ -116,6 +116,8 @@ def _normalize_memory_questions(questions):
     for q in questions or ():
         if not isinstance(q, dict):
             continue
+        if not q.get("paperId") and q.get("id") not in (None, ""):
+            q["paperId"] = q["id"]
         tname = str(q.get("typeName") or q.get("questionTypeName") or "").strip()
         if tname in _TYPE_NAME_TO_ID:
             if _TYPE_NAME_TO_ID[tname] == 3:
@@ -158,6 +160,9 @@ def _is_untimed_paper(res):
     return res.get("duration") in (None, "", 0, "0")
 
 
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
 def _extract_record_id(res):
     if not isinstance(res, dict):
         return None
@@ -168,6 +173,9 @@ def _extract_record_id(res):
             return str(val)
     elif data not in (None, "") and not isinstance(data, (bool, list)):
         return str(data)
+    msg = res.get("msg")
+    if isinstance(msg, str) and _UUID_RE.match(msg.strip()):
+        return msg.strip()
     return None
 
 
