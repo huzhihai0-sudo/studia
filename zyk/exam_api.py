@@ -96,13 +96,13 @@ def _unwrap_paper(payload):
 
 def _is_untimed_paper(res):
     """Return True only when the paper explicitly indicates no time limit."""
-    if not isinstance(res, dict):
+    if not isinstance(res, dict) or "duration" not in res:
         return False
     for key in ("limitTime", "timeLimit", "answerTime"):
         val = res.get(key)
         if val not in (None, "", 0, "0", False):
             return False
-    return "duration" in res and res.get("duration") in (0, "0")
+    return res.get("duration") in (None, "", 0, "0")
 
 
 def _extract_record_id(res):
@@ -165,6 +165,10 @@ class ZykExamAPI:
         if response.status_code >= 500:
             raise _passing(ExamError("平台返回 HTTP %s" % response.status_code))
         if response.status_code != 200:
+            logger.warning(
+                "资源库试卷接口异常：%s %s · HTTP %s · body=%s",
+                method, url, response.status_code, response.text.strip()[:300],
+            )
             raise ExamError("平台返回 HTTP %s" % response.status_code)
         try:
             payload = response.json()
@@ -220,12 +224,7 @@ class ZykExamAPI:
             raise ExamError("无法确认当前登录用户 ID")
         result = self.request("GET", "/teacher/exam/record/list", read="作答记录",
                               params={"examId": exam_id, "studentId": self.user_id})
-        recs = _checked_list(result)
-        if not recs:
-            alt = self.request("GET", "/teacher/myAchievements/selectTaskExamRecord", read="作答记录",
-                               params={"examId": exam_id, "studentId": self.user_id})
-            recs = _checked_list(alt)
-        return recs
+        return _checked_list(result)
 
     def completion_status(self, exam_id):
         if not exam_id:

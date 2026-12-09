@@ -148,29 +148,38 @@ class ZykRulesTest(unittest.TestCase):
         # Case 1: duration > 0 and surplusSecond == 0 without taskExamRecord -> stays 0
         r1 = MagicMock(status_code=200)
         r1.json.return_value = {"id": "e1", "duration": 60, "surplusSecond": 0, "questions": [{"id": "q1", "typeId": 1}]}
-        # Case 2: duration missing and surplusSecond == 0 -> stays 0
+        # Case 2: duration key missing and surplusSecond == 0 -> stays 0
         r2 = MagicMock(status_code=200)
         r2.json.return_value = {"id": "e2", "surplusSecond": 0, "questions": [{"id": "q1", "typeId": 1}]}
         # Case 3: duration == 0 explicitly -> normalized to None
         r3 = MagicMock(status_code=200)
         r3.json.return_value = {"id": "e3", "duration": 0, "surplusSecond": 0, "questions": [{"id": "q1", "typeId": 1}]}
+        # Case 4: duration is explicitly None (real zyk untimed homework shape) -> normalized to None
+        r4 = MagicMock(status_code=200)
+        r4.json.return_value = {"id": "e4", "duration": None, "surplusSecond": 0, "questions": [{"id": "q1", "typeId": 1}]}
 
-        session.request.side_effect = [r1, r2, r3]
+        session.request.side_effect = [r1, r2, r3, r4]
         self.assertEqual(api.paper("e1")["surplusSecond"], 0)
         self.assertEqual(api.paper("e2")["surplusSecond"], 0)
         self.assertIsNone(api.paper("e3")["surplusSecond"])
+        self.assertIsNone(api.paper("e4")["surplusSecond"])
 
-    def test_records_fallback_failure_raises_instead_of_returning_empty(self):
+    def test_records_empty_returns_empty_and_failure_raises(self):
         client = MagicMock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
         session = MagicMock()
         api = ZykExamAPI(client, session=session)
 
+        # Unattempted paper returns empty list directly without calling any extra endpoint
         empty_resp = MagicMock(status_code=200)
         empty_resp.json.return_value = {"code": 200, "rows": []}
+        session.request.return_value = empty_resp
+        self.assertEqual(api.records("e1"), [])
+        self.assertEqual(session.request.call_count, 1)
+
+        # Platform error raises ExamError instead of returning []
         fail_resp = MagicMock(status_code=200, text='{"code": 500, "msg": "error"}')
         fail_resp.json.return_value = {"code": 500, "msg": "error"}
-
-        session.request.side_effect = [empty_resp, fail_resp, fail_resp, fail_resp]
+        session.request.side_effect = [fail_resp, fail_resp, fail_resp]
         with patch("zyk.exam_api.time.sleep"):
             with self.assertRaises(ExamError):
                 api.records("e1")

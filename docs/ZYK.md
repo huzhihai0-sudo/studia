@@ -19,7 +19,7 @@
 - **目录展开**：`GET /teacher/courseContent/studyList` 按 `level=1`（模块）、`level=2`（章节/子节点）、`level=3`（文件夹）展开学习单元。
 - **答题与交卷**：
   - 试卷拉取优先请求 `/teacher/exam/paper`，回退 `/teacher/homeworkExam/paper`；
-  - 将 `typeName="判断题"` 统一归一化为 `typeId=3`，仅在明确不限时（`duration=0` 且无其他限时字段）时将 `surplusSecond=0` 归一化为 `None`；
+  - 将 `typeName="判断题"` 统一归一化为 `typeId=3`，仅在明确不限时（`duration` 字段为 `None`/`0` 且无其他限时字段）时将 `surplusSecond=0` 归一化为 `None`；
   - 作业无 `taskExamRecord` 时为每次作答生成独立的临时 `task_id`，提交前记录已有作答记录快照并严格按新记录校验交卷结果；
   - 提交按 `categoryId` 分流至 `/teacher/homeworkExam/add`（作业/测验）或 `/teacher/exam/record`（考试）。
 - **职教云统一登录**：MOOC 与资源库共用「职教云登录」，登录一次自动同时接入两个平台，退出时同步退出，课程列表仍分开展示。
